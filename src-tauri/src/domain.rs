@@ -826,6 +826,29 @@ pub struct HistoryListInput {
     pub before: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchInput {
+    pub query: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleDetailInput {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonDetailInput {
+    pub title_id: String,
+    pub season: i64,
+}
+
 pub fn valid_library_status(status: &str) -> bool {
     matches!(
         status,

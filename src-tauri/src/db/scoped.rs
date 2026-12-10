@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::db::catalog::{escape_like, load_summaries, resolve_title_id};
+use crate::db::catalog::{escape_like, load_summaries_with_user_state, resolve_title_id};
 use crate::db::media::MediaServerRecord;
 use crate::db::now_secs;
 use crate::db::settings::AppSettings;
@@ -23,7 +23,7 @@ use crate::domain::{
     completion_threshold, episode_boundary_id, is_complete, parse_episode_boundary_id, percent,
     valid_library_status, ContinueEntryDto, ContinueListInput, HistoryClearResult, HistoryEntryDto,
     HistoryListInput, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, NextUpDto,
-    ProgressSetInput, ProgressSummary, TitleSummary,
+    ProgressSetInput, ProgressSummary, SeasonDetailDto, TitleDetail, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 
@@ -392,7 +392,7 @@ pub fn library_list(
         .query_map(params_from_iter(values.iter()), |row| row.get(0))?
         .collect::<Result<Vec<i64>, _>>()?;
 
-    let summaries = load_summaries(conn, &ids, &settings.region)?;
+    let summaries = title_summaries(conn, scope, &ids, &settings.region)?;
     let summary_map: HashMap<i64, TitleSummary> = ids.iter().copied().zip(summaries).collect();
     let progress = load_progress_map(conn, scope, &ids)?;
 
@@ -486,7 +486,7 @@ pub fn continue_list(
         .collect::<Result<Vec<_>, _>>()?;
 
     let title_ids = rows.iter().map(|row| row.0).collect::<Vec<_>>();
-    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summaries = title_summaries(conn, scope, &title_ids, &settings.region)?;
     let summary_map: HashMap<i64, TitleSummary> =
         title_ids.iter().copied().zip(summaries).collect();
 
@@ -685,7 +685,7 @@ pub fn history_list(
 
     let title_ids = rows.iter().map(|row| row.1).collect::<HashSet<_>>();
     let title_ids = title_ids.into_iter().collect::<Vec<_>>();
-    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summaries = title_summaries(conn, scope, &title_ids, &settings.region)?;
     let summary_map: HashMap<i64, TitleSummary> =
         title_ids.iter().copied().zip(summaries).collect();
 
@@ -797,7 +797,7 @@ pub fn library_upsert(
 
     let mut entry = load_library_entry(conn, scope, title_id)?
         .ok_or_else(|| AppError::not_found("The library entry was not found."))?;
-    let summary = load_summaries(conn, &[title_id], &settings.region)?
+    let summary = title_summaries(conn, scope, &[title_id], &settings.region)?
         .into_iter()
         .next()
         .ok_or_else(|| AppError::not_found("The title was not found."))?;
@@ -966,6 +966,167 @@ fn load_progress_summary(
         },
     )
     .map_err(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue reads. Shared metadata stays global; library, progress, next-up
+// and episode state are read for the caller's tenant only.
+// ---------------------------------------------------------------------------
+
+fn library_flags(conn: &Connection, scope: Scope, ids: &[i64]) -> AppResult<HashSet<i64>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT title_id FROM library WHERE tenant_id = ? AND title_id IN ({placeholders})"
+    );
+    let mut values: Vec<Value> = Vec::with_capacity(ids.len() + 1);
+    values.push(Value::Integer(scope.tenant_id));
+    values.extend(ids.iter().copied().map(Value::Integer));
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(values.iter()), |row| row.get(0))?;
+    Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+}
+
+/// Title summaries with the caller's own library and progress state.
+pub fn title_summaries(
+    conn: &Connection,
+    scope: Scope,
+    ids: &[i64],
+    region: &str,
+) -> AppResult<Vec<TitleSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let library = library_flags(conn, scope, ids)?;
+    let progress = load_progress_map(conn, scope, ids)?;
+    load_summaries_with_user_state(conn, ids, region, &library, &progress)
+}
+
+fn next_up(conn: &Connection, scope: Scope, title_id: i64) -> AppResult<Option<NextUpDto>> {
+    let latest: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT e.season_number, e.episode_number
+             FROM playback_state ps
+             JOIN episodes e ON e.id = ps.episode_id
+             WHERE ps.tenant_id = ?1 AND ps.title_id = ?2 AND ps.completed = 1
+               AND ps.episode_id > 0
+             ORDER BY e.season_number DESC, e.episode_number DESC LIMIT 1",
+            rusqlite::params![scope.tenant_id, title_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    crate::db::catalog::next_episode_after(conn, title_id, latest)
+}
+
+/// Shared title metadata with the caller's library, progress and next-up state.
+pub fn title_detail(
+    conn: &Connection,
+    scope: Scope,
+    settings: &AppSettings,
+    title_id: i64,
+) -> AppResult<Option<TitleDetail>> {
+    let Some(mut detail) = crate::db::catalog::load_detail_metadata(conn, title_id, settings)?
+    else {
+        return Ok(None);
+    };
+    let library = load_library_entry(conn, scope, title_id)?;
+    detail.title.in_library = library.is_some();
+    detail.title.progress = load_progress_map(conn, scope, &[title_id])?
+        .get(&title_id)
+        .cloned();
+    detail.library = library.map(|mut entry| {
+        entry.title_id = detail.title.id.clone();
+        entry
+    });
+    detail.next_up = next_up(conn, scope, title_id)?;
+    apply_recommendation_state(conn, scope, &mut detail.recommendations)?;
+    Ok(Some(detail))
+}
+
+fn apply_recommendation_state(
+    conn: &Connection,
+    scope: Scope,
+    recommendations: &mut [TitleSummary],
+) -> AppResult<()> {
+    let mut resolved: Vec<(usize, i64)> = Vec::new();
+    for (position, item) in recommendations.iter().enumerate() {
+        if let Some(id) = crate::db::catalog::find_title_id(conn, &item.id)? {
+            resolved.push((position, id));
+        }
+    }
+    let ids = resolved.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+    let library = library_flags(conn, scope, &ids)?;
+    let progress = load_progress_map(conn, scope, &ids)?;
+    for (position, id) in resolved {
+        recommendations[position].in_library = library.contains(&id);
+        recommendations[position].progress = progress.get(&id).cloned();
+    }
+    Ok(())
+}
+
+/// Shared season metadata with the caller's episode watched and progress state.
+pub fn season_detail(
+    conn: &Connection,
+    scope: Scope,
+    title_id: i64,
+    season_number: i64,
+) -> AppResult<Option<SeasonDetailDto>> {
+    let Some(mut detail) =
+        crate::db::catalog::season_detail_metadata(conn, title_id, season_number)?
+    else {
+        return Ok(None);
+    };
+    let state = season_playback_state(conn, scope, title_id, season_number)?;
+    for episode in &mut detail.episodes {
+        if let Some((watched, progress)) = state.get(&episode.id) {
+            episode.watched = *watched;
+            episode.progress = Some(progress.clone());
+        }
+    }
+    Ok(Some(detail))
+}
+
+type SeasonEpisodeState = HashMap<String, (bool, ProgressSummary)>;
+
+fn season_playback_state(
+    conn: &Connection,
+    scope: Scope,
+    title_id: i64,
+    season_number: i64,
+) -> AppResult<SeasonEpisodeState> {
+    let mut statement = conn.prepare(
+        "SELECT ps.episode_id, e.season_number, e.episode_number, ps.completed,
+                ps.position_sec, ps.duration_sec, ps.updated_at
+         FROM playback_state ps
+         JOIN episodes e ON e.id = ps.episode_id
+         WHERE ps.tenant_id = ?1 AND ps.title_id = ?2 AND e.season_number = ?3",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![scope.tenant_id, title_id, season_number],
+        |row| {
+            let episode_id: i64 = row.get(0)?;
+            let position: i64 = row.get(4)?;
+            let duration: i64 = row.get(5)?;
+            Ok((
+                episode_boundary_id(episode_id),
+                (
+                    row.get::<_, i64>(3)? == 1,
+                    ProgressSummary {
+                        episode_id: Some(episode_boundary_id(episode_id)),
+                        season: row.get(1)?,
+                        episode: row.get(2)?,
+                        position_sec: position,
+                        duration_sec: duration,
+                        percent: percent(position, duration),
+                        updated_at: row.get(6)?,
+                    },
+                ),
+            ))
+        },
+    )?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
 }
 
 pub fn list_media_servers(conn: &Connection, scope: Scope) -> AppResult<Vec<MediaServerRecord>> {
@@ -1258,5 +1419,157 @@ mod tests {
             Ok(())
         })
         .expect("reserved subject");
+    }
+
+    fn seed_series(db: &Db) -> (i64, String, Vec<i64>) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO titles (kind, title, sort_title, fetched_at, updated_at)
+                 VALUES ('series', 'Scoped Show', 'scoped show', 0, 0)",
+                [],
+            )?;
+            let title_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_ids (title_id, source, external_id, kind, is_primary, updated_at)
+                 VALUES (?1, 'tmdb', '900', 'tv', 1, 0)",
+                [title_id],
+            )?;
+            conn.execute(
+                "INSERT INTO seasons (title_id, season_number, name, overview, episode_count)
+                 VALUES (?1, 1, 'Season 1', '', 2)",
+                [title_id],
+            )?;
+            let mut episode_ids = Vec::new();
+            for number in 1..=2 {
+                conn.execute(
+                    "INSERT INTO episodes (title_id, season_number, episode_number, name, updated_at)
+                     VALUES (?1, 1, ?2, ?3, 0)",
+                    rusqlite::params![title_id, number, format!("Episode {number}")],
+                )?;
+                episode_ids.push(conn.last_insert_rowid());
+            }
+            Ok((title_id, "tmdb:tv:900".to_string(), episode_ids))
+        })
+        .expect("series")
+    }
+
+    #[test]
+    fn catalogue_summaries_show_only_the_callers_library_and_progress() {
+        let db = Db::open_in_memory().expect("db");
+        let (title_id, boundary, _) = seed_series(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                alice,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            progress_set(
+                conn,
+                alice,
+                ProgressSetInput {
+                    title_id: boundary.clone(),
+                    episode_id: None,
+                    position_sec: 30,
+                    duration_sec: 100,
+                    completed: None,
+                },
+            )?;
+
+            let alice_items = title_summaries(conn, alice, &[title_id], &settings.region)?;
+            assert!(alice_items[0].in_library);
+            assert_eq!(
+                alice_items[0].progress.as_ref().map(|item| item.percent),
+                Some(30)
+            );
+
+            let bob_items = title_summaries(conn, bob, &[title_id], &settings.region)?;
+            assert!(!bob_items[0].in_library);
+            assert!(bob_items[0].progress.is_none());
+            Ok(())
+        })
+        .expect("summaries scope");
+    }
+
+    #[test]
+    fn catalogue_detail_keeps_user_state_in_the_callers_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let (title_id, boundary, episode_ids) = seed_series(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                alice,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            progress_set(
+                conn,
+                alice,
+                ProgressSetInput {
+                    title_id: boundary.clone(),
+                    episode_id: Some(episode_boundary_id(episode_ids[0])),
+                    position_sec: 100,
+                    duration_sec: 100,
+                    completed: Some(true),
+                },
+            )?;
+
+            let alice_detail = title_detail(conn, alice, &settings, title_id)
+                .expect("alice call")
+                .expect("alice detail");
+            assert!(alice_detail.title.in_library);
+            assert!(alice_detail.library.is_some());
+            assert!(alice_detail.title.progress.is_some());
+            assert_eq!(
+                alice_detail.next_up.as_ref().map(|item| item.episode),
+                Some(2)
+            );
+
+            let bob_detail = title_detail(conn, bob, &settings, title_id)
+                .expect("bob call")
+                .expect("bob detail");
+            assert!(!bob_detail.title.in_library);
+            assert!(bob_detail.library.is_none());
+            assert!(bob_detail.title.progress.is_none());
+            assert_eq!(
+                bob_detail.next_up.as_ref().map(|item| item.episode),
+                Some(1)
+            );
+
+            let alice_season = season_detail(conn, alice, title_id, 1)
+                .expect("alice season call")
+                .expect("alice season");
+            assert!(alice_season.episodes[0].watched);
+            assert!(alice_season.episodes[0].progress.is_some());
+            assert!(!alice_season.episodes[1].watched);
+
+            let bob_season = season_detail(conn, bob, title_id, 1)
+                .expect("bob season call")
+                .expect("bob season");
+            assert!(bob_season
+                .episodes
+                .iter()
+                .all(|episode| !episode.watched && episode.progress.is_none()));
+            Ok(())
+        })
+        .expect("detail scope");
     }
 }

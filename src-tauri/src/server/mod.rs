@@ -389,7 +389,9 @@ mod tests {
         let response = server
             .router
             .clone()
-            .oneshot(invoke_request(r#"{"command":"catalog_home","args":{}}"#))
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_browse","args":{"input":{"kind":"trending"}}}"#,
+            ))
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
@@ -498,5 +500,157 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn catalogue_commands_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("catalogue-subject");
+        let commands = [
+            r#"{"command":"catalog_home","args":{}}"#,
+            r#"{"command":"catalog_search","args":{"input":{"query":"fight"}}}"#,
+            r#"{"command":"title_detail","args":{"input":{"id":"tmdb:movie:550"}}}"#,
+            r#"{"command":"season_detail","args":{"input":{"titleId":"tmdb:tv:1","season":1}}}"#,
+        ];
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            for payload in commands {
+                let response = server
+                    .router
+                    .clone()
+                    .oneshot(invoke_request_as(subject, payload))
+                    .await
+                    .expect("response");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused for {payload}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_home_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("catalog-home-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"catalog_home","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_search_with_an_empty_query_returns_an_empty_page() {
+        let server = build_test_server("catalog-search-empty");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_search","args":{"input":{"query":"   "}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("\"totalResults\":0"),
+            "unexpected body: {text}"
+        );
+        assert!(text.contains("\"items\":[]"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_search_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("catalog-search-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_search","args":{"input":{"query":"fight"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn title_detail_requires_an_input() {
+        let server = build_test_server("title-detail-input");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"title_detail","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn title_detail_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("title-detail-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"title_detail","args":{"input":{"id":"tmdb:movie:550"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn season_detail_rejects_a_negative_season() {
+        let server = build_test_server("season-detail-negative");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"season_detail","args":{"input":{"titleId":"tmdb:tv:1","season":-1}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn season_detail_requires_an_input() {
+        let server = build_test_server("season-detail-input");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"season_detail","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn season_detail_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("season-detail-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"season_detail","args":{"input":{"titleId":"tmdb:tv:1","season":1}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
     }
 }

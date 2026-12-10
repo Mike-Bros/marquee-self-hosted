@@ -11,14 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::catalog;
+use crate::db::now_secs;
 use crate::db::scoped::{self, Scope};
 use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
-    summary_from_row, Bootstrap, ContinueListInput, HistoryListInput, LibraryListInput,
-    MediaServerSummary, SourceState,
+    summary_from_row, Bootstrap, ContinueListInput, HistoryListInput, HomePayload,
+    LibraryListInput, MediaServerSummary, SearchInput, SearchPage, SeasonDetailDto,
+    SeasonDetailInput, Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::tmdb::normalize::NormalizedTitle;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeRequest {
@@ -54,6 +57,10 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "library_list" => to_value(library_list(state, scope, &args).await?),
         "continue_list" => to_value(continue_list(state, scope, &args).await?),
         "history_list" => to_value(history_list(state, scope, &args).await?),
+        "catalog_home" => to_value(catalog_home(state, scope).await?),
+        "catalog_search" => to_value(catalog_search(state, scope, &args).await?),
+        "title_detail" => to_value(title_detail(state, scope, &args).await?),
+        "season_detail" => to_value(season_detail(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -207,4 +214,419 @@ async fn history_list(
         .db
         .run(move |conn| scoped::history_list(conn, scope, &settings, input.unwrap_or_default()))
         .await
+}
+
+fn required_input<T>(args: &Value, key: &str) -> AppResult<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    match args.get(key) {
+        None | Some(Value::Null) => Err(AppError::validation(format!(
+            "The {key} argument is required."
+        ))),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| AppError::validation(format!("The {key} argument is invalid."))),
+    }
+}
+
+fn filter_kind(items: Vec<TitleSummary>, kind: Option<&str>) -> Vec<TitleSummary> {
+    let Some(kind) = kind else {
+        return items;
+    };
+    let wanted = if kind == "movie" { "film" } else { kind };
+    items
+        .into_iter()
+        .filter(|item| item.kind == wanted)
+        .collect()
+}
+
+struct PendingSection {
+    id: &'static str,
+    title: &'static str,
+    items: Vec<NormalizedTitle>,
+    stale: bool,
+}
+
+async fn catalog_home(state: &AppState, scope: Scope) -> AppResult<HomePayload> {
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let (today, week, movies, series) = tokio::join!(
+        state.tmdb.trending("all", "day", 1, &settings.language),
+        state.tmdb.trending("all", "week", 1, &settings.language),
+        state
+            .tmdb
+            .discover("movie", 1, &settings.language, "popularity.desc"),
+        state
+            .tmdb
+            .discover("tv", 1, &settings.language, "popularity.desc"),
+    );
+
+    let mut pending = Vec::new();
+    let mut first_error: Option<AppError> = None;
+
+    match today {
+        Ok(fetched) => pending.push(PendingSection {
+            id: "trending-today",
+            title: "TMDB trending today",
+            items: fetched.value,
+            stale: fetched.stale,
+        }),
+        Err(error) => {
+            tracing::warn!(code = error.code.as_str(), "home trending section failed");
+            first_error.get_or_insert(error);
+        }
+    }
+
+    match week {
+        Ok(fetched) => {
+            let mut items = fetched.value;
+            items.sort_by(|left, right| right.vote_average.total_cmp(&left.vote_average));
+            items.truncate(20);
+            pending.push(PendingSection {
+                id: "top-rated-week",
+                title: "TMDB top rated this week",
+                items,
+                stale: fetched.stale,
+            });
+        }
+        Err(error) => {
+            tracing::warn!(code = error.code.as_str(), "home rated section failed");
+            first_error.get_or_insert(error);
+        }
+    }
+
+    match movies {
+        Ok(fetched) => pending.push(PendingSection {
+            id: "popular-movies",
+            title: "Popular movies",
+            items: fetched.value,
+            stale: fetched.stale,
+        }),
+        Err(error) => {
+            tracing::warn!(code = error.code.as_str(), "home movie section failed");
+            first_error.get_or_insert(error);
+        }
+    }
+
+    match series {
+        Ok(fetched) => pending.push(PendingSection {
+            id: "popular-series",
+            title: "Popular series",
+            items: fetched.value,
+            stale: fetched.stale,
+        }),
+        Err(error) => {
+            tracing::warn!(code = error.code.as_str(), "home series section failed");
+            first_error.get_or_insert(error);
+        }
+    }
+
+    pending.retain(|section| !section.items.is_empty());
+    let had_error = first_error.is_some();
+    if pending.is_empty() {
+        return Err(first_error.unwrap_or_else(|| {
+            AppError::new(
+                crate::error::ErrorCode::TmdbError,
+                "TMDB returned no catalogue sections.",
+            )
+        }));
+    }
+
+    let region = settings.region.clone();
+    let sections = state
+        .db
+        .run(move |conn| {
+            let mut built = Vec::new();
+            for section in pending {
+                let mut ids = Vec::new();
+                for item in &section.items {
+                    ids.push(catalog::upsert_title(conn, item)?);
+                }
+                let items = scoped::title_summaries(conn, scope, &ids, &region)?;
+                if items.is_empty() {
+                    continue;
+                }
+                built.push(Section {
+                    id: section.id.to_string(),
+                    title: section.title.to_string(),
+                    kind: "poster".to_string(),
+                    items,
+                    stale: section.stale,
+                });
+            }
+            Ok(built)
+        })
+        .await?;
+
+    let stale = had_error || sections.iter().any(|section| section.stale);
+    Ok(HomePayload {
+        sections,
+        region: settings.region,
+        generated_at: now_secs(),
+        stale,
+        demo: false,
+    })
+}
+
+async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResult<SearchPage> {
+    let input: SearchInput = required_input(args, "input")?;
+    let query = input.query.trim().to_string();
+    let page = input.page.unwrap_or(1).clamp(1, 500);
+    let kind = input.kind.filter(|kind| !kind.trim().is_empty());
+
+    if query.is_empty() {
+        return Ok(SearchPage {
+            query,
+            page: 1,
+            total_pages: 1,
+            total_results: 0,
+            items: Vec::new(),
+            local_only: false,
+            stale: false,
+            demo: false,
+        });
+    }
+    if query.len() > 200 {
+        return Err(AppError::validation(
+            "Search queries are limited to 200 characters.",
+        ));
+    }
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let local = state
+        .db
+        .run({
+            let query = query.clone();
+            let region = settings.region.clone();
+            move |conn| {
+                let ids = catalog::search_local_ids(conn, &query, 20)?;
+                scoped::title_summaries(conn, scope, &ids, &region)
+            }
+        })
+        .await?;
+    let local = filter_kind(local, kind.as_deref());
+
+    let remote = match state.tmdb.search(&query, page, &settings.language).await {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            if local.is_empty() {
+                return Err(error);
+            }
+            tracing::warn!(
+                code = error.code.as_str(),
+                "remote search failed; returning local"
+            );
+            let mut items = local;
+            catalog::rank_search_results(&mut items, &query);
+            return Ok(SearchPage {
+                query,
+                page,
+                total_pages: 1,
+                total_results: items.len() as i64,
+                items,
+                local_only: true,
+                stale: true,
+                demo: false,
+            });
+        }
+    };
+
+    let remote_stale = remote.stale;
+    let total_pages = remote.value.total_pages;
+    let total_results = remote.value.total_results;
+    let items = state
+        .db
+        .run({
+            let remote = remote.value.items;
+            let region = settings.region.clone();
+            move |conn| {
+                let mut ids = Vec::new();
+                for item in &remote {
+                    ids.push(catalog::upsert_title(conn, item)?);
+                }
+                scoped::title_summaries(conn, scope, &ids, &region)
+            }
+        })
+        .await?;
+    let remote = filter_kind(items, kind.as_deref());
+
+    let mut merged = local;
+    for item in remote {
+        if !merged.iter().any(|existing| existing.id == item.id) {
+            merged.push(item);
+        }
+    }
+    catalog::rank_search_results(&mut merged, &query);
+    merged.truncate(40);
+
+    Ok(SearchPage {
+        query,
+        page,
+        total_pages,
+        total_results,
+        items: merged,
+        local_only: false,
+        stale: remote_stale,
+        demo: false,
+    })
+}
+
+async fn title_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult<TitleDetail> {
+    let input: TitleDetailInput = required_input(args, "input")?;
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let existing_id = state
+        .db
+        .run({
+            let id = input.id.clone();
+            move |conn| catalog::find_title_id(conn, &id)
+        })
+        .await?;
+
+    let tmdb_ref = match crate::domain::parse_title_boundary_id(&input.id) {
+        Some((kind, id)) => id.parse::<i64>().ok().map(|id| (kind, id)),
+        None => match existing_id {
+            Some(title_id) => {
+                state
+                    .db
+                    .run(move |conn| catalog::tmdb_ref_for_title(conn, title_id))
+                    .await?
+            }
+            None => None,
+        },
+    };
+    let Some((tmdb_kind, tmdb_id)) = tmdb_ref else {
+        return Err(AppError::not_found(
+            "That title is not in the local catalogue.",
+        ));
+    };
+
+    match state
+        .tmdb
+        .detail(&tmdb_kind, tmdb_id, &settings.language, &settings.region)
+        .await
+    {
+        Ok(fetched) => {
+            let stale = fetched.stale;
+            let detail = fetched.value;
+            let settings_for_load = settings.clone();
+            let loaded = state
+                .db
+                .run(move |conn| {
+                    let title_id = catalog::upsert_detail(conn, &detail)?;
+                    scoped::title_detail(conn, scope, &settings_for_load, title_id)
+                })
+                .await?
+                .ok_or_else(|| AppError::not_found("The title could not be loaded."))?;
+            Ok(TitleDetail {
+                stale: stale || loaded.stale,
+                ..loaded
+            })
+        }
+        Err(error) => {
+            if let Some(title_id) = existing_id {
+                if let Some(mut detail) = state
+                    .db
+                    .run({
+                        let settings = settings.clone();
+                        move |conn| scoped::title_detail(conn, scope, &settings, title_id)
+                    })
+                    .await?
+                {
+                    tracing::warn!(
+                        code = error.code.as_str(),
+                        "title refresh failed; serving cached detail"
+                    );
+                    detail.stale = true;
+                    return Ok(detail);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn season_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult<SeasonDetailDto> {
+    let input: SeasonDetailInput = required_input(args, "input")?;
+    if input.season < 0 {
+        return Err(AppError::validation("Season numbers cannot be negative."));
+    }
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let title_id = state
+        .db
+        .run({
+            let id = input.title_id.clone();
+            move |conn| catalog::resolve_title_id(conn, &id)
+        })
+        .await?;
+    let tmdb_ref = state
+        .db
+        .run(move |conn| catalog::tmdb_ref_for_title(conn, title_id))
+        .await?;
+    let Some((tmdb_kind, tmdb_id)) = tmdb_ref else {
+        return Err(AppError::not_found("That title has no TMDB record."));
+    };
+    if tmdb_kind != "tv" {
+        return Err(AppError::validation("Only series have seasons."));
+    }
+
+    match state
+        .tmdb
+        .season(tmdb_id, input.season, &settings.language)
+        .await
+    {
+        Ok(fetched) => {
+            let stale = fetched.stale;
+            let season = fetched.value;
+            let loaded = state
+                .db
+                .run(move |conn| {
+                    catalog::upsert_season_detail(conn, title_id, &season)?;
+                    scoped::season_detail(conn, scope, title_id, input.season)
+                })
+                .await?
+                .ok_or_else(|| AppError::not_found("That season is not available."))?;
+            Ok(SeasonDetailDto { stale, ..loaded })
+        }
+        Err(error) => {
+            if let Some(mut detail) = state
+                .db
+                .run(move |conn| scoped::season_detail(conn, scope, title_id, input.season))
+                .await?
+            {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "season refresh failed; serving cached episodes"
+                );
+                detail.stale = true;
+                return Ok(detail);
+            }
+            Err(error)
+        }
+    }
 }

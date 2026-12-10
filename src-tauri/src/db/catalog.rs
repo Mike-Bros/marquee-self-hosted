@@ -568,6 +568,26 @@ pub fn load_summaries(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let library = load_library_flags(conn, ids)?;
+    let progress = load_progress_map(conn, ids)?;
+    load_summaries_with_user_state(conn, ids, region, &library, &progress)
+}
+
+/// Load title summaries with the caller's own library and progress state.
+///
+/// The web surface passes state read through `db::scoped`, so one tenant's rows
+/// never stand in for another's. The desktop maintenance path passes the rows
+/// `load_summaries` reads.
+pub(crate) fn load_summaries_with_user_state(
+    conn: &Connection,
+    ids: &[i64],
+    region: &str,
+    library: &HashSet<i64>,
+    progress: &HashMap<i64, ProgressSummary>,
+) -> AppResult<Vec<TitleSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let placeholders = placeholders(ids.len());
     let sql = format!(
@@ -586,8 +606,6 @@ pub fn load_summaries(
         .collect::<Result<Vec<_>, _>>()?;
 
     let offers = load_offer_summaries(conn, ids, region)?;
-    let library = load_library_flags(conn, ids)?;
-    let progress = load_progress_map(conn, ids)?;
 
     let mut by_id = HashMap::new();
     for record in records {
@@ -702,6 +720,16 @@ pub fn search_local(
     region: &str,
     limit: usize,
 ) -> AppResult<Vec<TitleSummary>> {
+    let ids = search_local_ids(conn, query, limit)?;
+    load_summaries(conn, &ids, region)
+}
+
+/// The shared local title matches for a search query, newest popularity first.
+pub(crate) fn search_local_ids(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> AppResult<Vec<i64>> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
@@ -717,7 +745,7 @@ pub fn search_local(
     let ids = statement
         .query_map(rusqlite::params![pattern, limit as i64], |row| row.get(0))?
         .collect::<Result<Vec<i64>, _>>()?;
-    load_summaries(conn, &ids, region)
+    Ok(ids)
 }
 
 pub fn load_detail(
@@ -725,7 +753,33 @@ pub fn load_detail(
     title_id: i64,
     settings: &AppSettings,
 ) -> AppResult<Option<TitleDetail>> {
-    let mut summaries = load_summaries(conn, &[title_id], &settings.region)?;
+    let Some(mut detail) = load_detail_metadata(conn, title_id, settings)? else {
+        return Ok(None);
+    };
+    detail.library = load_library_entry(conn, title_id)?.map(|mut entry| {
+        entry.title_id = detail.title.id.clone();
+        entry
+    });
+    detail.next_up = load_next_up(conn, title_id)?;
+    Ok(Some(detail))
+}
+
+/// The shared metadata half of a title detail.
+///
+/// Library, progress and next-up state are user owned, so the web surface
+/// fills them from `db::scoped` instead of using the desktop rows.
+pub(crate) fn load_detail_metadata(
+    conn: &Connection,
+    title_id: i64,
+    settings: &AppSettings,
+) -> AppResult<Option<TitleDetail>> {
+    let mut summaries = load_summaries_with_user_state(
+        conn,
+        &[title_id],
+        &settings.region,
+        &HashSet::new(),
+        &HashMap::new(),
+    )?;
     let Some(summary) = summaries.pop() else {
         return Ok(None);
     };
@@ -752,12 +806,8 @@ pub fn load_detail(
         &settings.region,
         &settings.subscribed_providers,
     )?;
-    let library = load_library_entry(conn, title_id)?.map(|mut entry| {
-        entry.title_id = summary.id.clone();
-        entry
-    });
-    let recommendations = load_recommendations(conn, &metadata.recommendations, &settings.region)?;
-    let next_up = load_next_up(conn, title_id)?;
+    let recommendations =
+        load_recommendations_metadata(conn, &metadata.recommendations, &settings.region)?;
 
     let now = now_secs();
     let stale = now.saturating_sub(fetched_at) > DETAIL_TTL_SECS;
@@ -772,8 +822,8 @@ pub fn load_detail(
         external_ids,
         offers,
         recommendations,
-        library,
-        next_up,
+        library: None,
+        next_up: None,
         stale,
         last_checked_at: Some(fetched_at),
         demo: false,
@@ -833,12 +883,19 @@ pub fn providers_list(conn: &Connection, subscribed: &[String]) -> AppResult<Vec
     Ok(providers)
 }
 
-pub fn season_detail(
+struct SeasonHeader {
+    title_boundary: String,
+    name: String,
+    overview: String,
+    poster_path: Option<String>,
+    air_date: Option<String>,
+}
+
+fn season_header(
     conn: &Connection,
     title_id: i64,
     season_number: i64,
-    settings: &AppSettings,
-) -> AppResult<Option<SeasonDetailDto>> {
+) -> AppResult<Option<SeasonHeader>> {
     let season: Option<(String, String, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT name, overview, poster_path, air_date FROM seasons
@@ -859,19 +916,62 @@ pub fn season_detail(
             |row| row.get(0),
         )
         .optional()?;
-    let title_id_boundary = title_boundary
+    let title_boundary = title_boundary
         .map(|id| title_boundary_id("tv", id.parse::<i64>().unwrap_or_default()))
         .unwrap_or_else(|| format!("title:{title_id}"));
 
-    let _ = settings;
-    let episodes = load_episodes(conn, title_id, &title_id_boundary, season_number)?;
-    Ok(Some(SeasonDetailDto {
-        title_id: title_id_boundary,
-        season_number,
+    Ok(Some(SeasonHeader {
+        title_boundary,
         name,
         overview,
         poster_path,
         air_date,
+    }))
+}
+
+pub fn season_detail(
+    conn: &Connection,
+    title_id: i64,
+    season_number: i64,
+    settings: &AppSettings,
+) -> AppResult<Option<SeasonDetailDto>> {
+    let _ = settings;
+    let Some(header) = season_header(conn, title_id, season_number)? else {
+        return Ok(None);
+    };
+    let episodes = load_episodes(conn, title_id, &header.title_boundary, season_number)?;
+    Ok(Some(SeasonDetailDto {
+        title_id: header.title_boundary,
+        season_number,
+        name: header.name,
+        overview: header.overview,
+        poster_path: header.poster_path,
+        air_date: header.air_date,
+        episodes,
+        stale: false,
+    }))
+}
+
+/// The shared metadata half of a season detail, without episode playback state.
+///
+/// Episode watched and progress flags are user owned, so the web surface fills
+/// them from `db::scoped`.
+pub(crate) fn season_detail_metadata(
+    conn: &Connection,
+    title_id: i64,
+    season_number: i64,
+) -> AppResult<Option<SeasonDetailDto>> {
+    let Some(header) = season_header(conn, title_id, season_number)? else {
+        return Ok(None);
+    };
+    let episodes = load_episodes_metadata(conn, title_id, &header.title_boundary, season_number)?;
+    Ok(Some(SeasonDetailDto {
+        title_id: header.title_boundary,
+        season_number,
+        name: header.name,
+        overview: header.overview,
+        poster_path: header.poster_path,
+        air_date: header.air_date,
         episodes,
         stale: false,
     }))
@@ -895,6 +995,41 @@ fn load_seasons(conn: &Connection, title_id: i64) -> AppResult<Vec<SeasonSummary
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(seasons)
+}
+
+fn load_episodes_metadata(
+    conn: &Connection,
+    title_id: i64,
+    title_boundary: &str,
+    season_number: i64,
+) -> AppResult<Vec<EpisodeDto>> {
+    let mut statement = conn.prepare(
+        "SELECT id, season_number, episode_number, name, overview, still_path,
+                air_date, runtime_min, special
+         FROM episodes
+         WHERE title_id = ?1 AND season_number = ?2
+         ORDER BY episode_number ASC",
+    )?;
+    let episodes = statement
+        .query_map(rusqlite::params![title_id, season_number], |row| {
+            let id: i64 = row.get(0)?;
+            Ok(EpisodeDto {
+                id: crate::domain::episode_boundary_id(id),
+                title_id: title_boundary.to_string(),
+                season: row.get(1)?,
+                number: row.get(2)?,
+                name: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                overview: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                still_path: row.get(5)?,
+                air_date: row.get(6)?,
+                runtime_min: row.get(7)?,
+                special: row.get::<_, i64>(8)? == 1,
+                watched: false,
+                progress: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(episodes)
 }
 
 fn load_episodes(
@@ -1003,6 +1138,15 @@ fn load_next_up(conn: &Connection, title_id: i64) -> AppResult<Option<NextUpDto>
         )
         .optional()?;
 
+    next_episode_after(conn, title_id, latest)
+}
+
+/// The next episode after the last completed one, or the first episode.
+pub(crate) fn next_episode_after(
+    conn: &Connection,
+    title_id: i64,
+    latest: Option<(i64, i64)>,
+) -> AppResult<Option<NextUpDto>> {
     let next = match latest {
         Some((season, episode)) => conn
             .query_row(
@@ -1154,11 +1298,7 @@ fn load_offer_details(
     Ok(offers)
 }
 
-fn load_recommendations(
-    conn: &Connection,
-    refs: &[RecommendationRef],
-    region: &str,
-) -> AppResult<Vec<TitleSummary>> {
+fn load_recommendation_ids(conn: &Connection, refs: &[RecommendationRef]) -> AppResult<Vec<i64>> {
     let mut ids = Vec::new();
     for reference in refs.iter().take(20) {
         let id = find_title_id(
@@ -1169,7 +1309,16 @@ fn load_recommendations(
             ids.push(id);
         }
     }
-    load_summaries(conn, &ids, region)
+    Ok(ids)
+}
+
+fn load_recommendations_metadata(
+    conn: &Connection,
+    refs: &[RecommendationRef],
+    region: &str,
+) -> AppResult<Vec<TitleSummary>> {
+    let ids = load_recommendation_ids(conn, refs)?;
+    load_summaries_with_user_state(conn, &ids, region, &HashSet::new(), &HashMap::new())
 }
 
 fn load_library_flags(conn: &Connection, ids: &[i64]) -> AppResult<HashSet<i64>> {
