@@ -1,5 +1,6 @@
 ﻿<script lang="ts">
   import {
+    apiErrorCode,
     catalogBrowse,
     catalogSearch,
     describeApiError,
@@ -41,6 +42,7 @@
   let loadingMore = $state(false);
   let error = $state("");
   let offline = $state(false);
+  let notImplemented = $state(false);
   let stale = $state(false);
   let demo = $state(true);
   let page = $state(1);
@@ -170,12 +172,14 @@
       error = "";
       stale = false;
       offline = false;
+      notImplemented = false;
       loadingMore = false;
       return;
     }
     status = "loading";
     error = "";
     offline = false;
+    notImplemented = false;
     loadingMore = false;
     try {
       const payload = await catalogBrowse({
@@ -284,6 +288,7 @@
     demo = payload.demo;
     error = "";
     offline = false;
+    notImplemented = false;
     status = "ready";
     browsePool.remember(mapped);
   }
@@ -291,6 +296,7 @@
   function fail(cause: unknown): void {
     error = describeApiError(cause);
     offline = isOfflineError(cause);
+    notImplemented = apiErrorCode(cause) === "NOT_IMPLEMENTED";
     status = items.length > 0 ? "ready" : "error";
     loadingMore = false;
   }
@@ -536,12 +542,20 @@
     <div class="skeleton-wrap"><SkeletonRail variant="poster" count={10} /></div>
   {:else if status === "error" && items.length === 0}
     <DataNotice
-      title={offline ? "You are offline" : "The catalogue could not load"}
-      body={`${error} Check your connection or change the region and filters.`}
+      title={offline
+        ? "You are offline"
+        : notImplemented
+          ? "Not implemented on the server"
+          : "The catalogue could not load"}
+      body={notImplemented
+        ? `${error} This is not a connection problem, and no demo catalogue was substituted for this request.`
+        : `${error} Check your connection or change the region and filters.`}
       actionLabel="Try again"
       onAction={retry}
-      secondaryLabel={app.liveData ? "Use demo catalogue" : undefined}
-      onSecondary={app.liveData ? () => app.useDemoCatalogue() : undefined}
+      secondaryLabel={app.liveData && !notImplemented ? "Use demo catalogue" : undefined}
+      onSecondary={app.liveData && !notImplemented
+        ? () => app.useDemoCatalogue()
+        : undefined}
     />
   {:else if items.length === 0}
     <PageEmpty

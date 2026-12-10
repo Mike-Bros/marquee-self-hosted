@@ -72,6 +72,7 @@
   }
 </script>
 
+{#if isTauri()}
 <div class="window-controls">
   <button class="capbtn" onclick={minimize} aria-label="Minimize window" title="Minimize">
     <Icon name="minus" size={12} />
@@ -88,6 +89,7 @@
     <Icon name="close" size={12} />
   </button>
 </div>
+{/if}
 
 <style>
   .window-controls {

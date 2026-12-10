@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isWebBackend } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import Icon from "./Icon.svelte";
@@ -28,7 +29,11 @@
       </button>
       <button class="button-line" onclick={useDemo}>Use the demo catalogue</button>
     </div>
-    <p class="demo-note">Sources are saved on this device. The demo catalogue needs no TMDB key.</p>
+    <p class="demo-note">
+      {isWebBackend()
+        ? "Demo sources stay in this browser session only and are not written to your server settings. The demo catalogue needs no TMDB key."
+        : "Sources are saved on this device. The demo catalogue needs no TMDB key."}
+    </p>
   </div>
 
   <div class="steps">

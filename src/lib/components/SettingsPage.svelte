@@ -29,7 +29,7 @@
   import { providerById, providers } from "../data/demo";
   import { formatLastSeen, hostFromUrl, isPrivateHostInput } from "../jellyfin";
   import { imageCacheStats, type ImageCacheStats } from "../images";
-  import { getAppInfo, hasBackend, isTauri, type AppInfo } from "../ipc";
+  import { getAppInfo, hasBackend, isTauri, isWebBackend, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import {
@@ -110,6 +110,7 @@
   ];
   const desktop = $derived(isTauri());
   const backend = $derived(hasBackend());
+  const webServer = $derived(isWebBackend() && hasBackend());
   const live = $derived(!app.demo);
   const jellyfinServers = $derived(
     app.mediaServers.filter((server) => server.kind === "jellyfin"),
@@ -977,8 +978,11 @@
           </select>
         </label>
         <p class="panel-note">
-          Region is saved on this device. Home refreshes the catalogue after a
-          change.
+          {desktop
+            ? "Region is saved on this device. Home refreshes the catalogue after a change."
+            : webServer
+              ? "Region is saved per user on the server. Home refreshes the catalogue after a change."
+              : "In this preview the region is not saved. Home refreshes the catalogue after a change."}
         </p>
       </section>
 
@@ -1018,9 +1022,11 @@
         <div class="source-group local-group">
           <h3>Local servers</h3>
           <p class="panel-note">
-            Jellyfin and Plex each have their own connection panel below. Their
-            state comes from Windows Credential Manager and the saved server
-            rows, not from this list.
+            {desktop
+              ? "Jellyfin and Plex each have their own connection panel below. Their state comes from Windows Credential Manager and the saved server rows, not from this list."
+              : webServer
+                ? "Jellyfin and Plex each have their own connection panel below. Their state comes from the server-side encrypted secret store and the saved server rows, not from this list."
+                : "Jellyfin and Plex each have their own connection panel below. Their state comes from the saved server rows, not from this list."}
           </p>
         </div>
       </section>
@@ -1880,15 +1886,30 @@
         </p>
       </section>
 
-      <section class="panel" aria-labelledby="native-licenses-title">
-        <div class="panel-head">
-          <div>
-            <h2 id="native-licenses-title">Third-party licenses</h2>
-            <p>Native playback libraries and their notices.</p>
+      {#if desktop}
+        <section class="panel" aria-labelledby="native-licenses-title">
+          <div class="panel-head">
+            <div>
+              <h2 id="native-licenses-title">Third-party licenses</h2>
+              <p>Native playback libraries and their notices.</p>
+            </div>
           </div>
-        </div>
-        <ThirdPartyLicenses />
-      </section>
+          <ThirdPartyLicenses />
+        </section>
+      {:else}
+        <section class="panel" aria-labelledby="native-licenses-title">
+          <div class="panel-head">
+            <div>
+              <h2 id="native-licenses-title">Third-party licenses</h2>
+              <p>Notices for components used in this build.</p>
+            </div>
+          </div>
+          <p class="panel-note">
+            Playback in this build runs in the browser. Desktop native playback
+            components are not part of this build, so they are not listed here.
+          </p>
+        </section>
+      {/if}
     </aside>
   </div>
 

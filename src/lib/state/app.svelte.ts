@@ -367,6 +367,15 @@ class AppStore {
     this.subscribed = [...demoProfile.subscribed];
     this.localConnected = [...demoProfile.localConnected];
     this.activeSource = "all";
+    if (isWebBackend()) {
+      // Local, labelled demo state only. Sample subscriptions must not be
+      // written into the user's real server settings through settings_update.
+      this.useDemoCatalogue();
+      this.announce(
+        "Demo sources restored locally. Your saved settings were not changed.",
+      );
+      return;
+    }
     this.announce("Demo sources restored");
     this.persistSources(previousSubscribed, previousLocal);
   }
@@ -429,6 +438,14 @@ class AppStore {
     this.subscribed = [];
     this.localConnected = [];
     this.activeSource = "all";
+    if (isWebBackend()) {
+      // Same local-only rule as restoreDemoSources: a preview must not clear
+      // or replace the user's real server settings.
+      this.announce(
+        "First run preview ready. Your saved settings were not changed.",
+      );
+      return;
+    }
     try {
       const settings = await settingsUpdate({
         onboardingComplete: false,
