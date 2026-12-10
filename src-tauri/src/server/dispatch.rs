@@ -23,6 +23,7 @@ use crate::domain::{
     TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
+use crate::player::PlaybackPlan;
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
 
@@ -71,6 +72,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "providers_list" => to_value(providers_list(state, scope).await?),
         "title_detail" => to_value(title_detail(state, scope, &args).await?),
         "season_detail" => to_value(season_detail(state, scope, &args).await?),
+        "player_source" => to_value(player_source(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -873,4 +875,16 @@ async fn season_detail(state: &AppState, scope: Scope, args: &Value) -> AppResul
             Err(error)
         }
     }
+}
+
+/// Resolve a built-in playback plan by title id. The plan itself is shared
+/// metadata from the copied core; only the default quality preference is the
+/// caller's own scoped setting. The WebView never supplies a URL.
+async fn player_source(state: &AppState, scope: Scope, args: &Value) -> AppResult<PlaybackPlan> {
+    let title_id = required_string(args, "titleId")?;
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    crate::player::plan_for_title_with_quality(&title_id, &settings.default_quality)
 }

@@ -454,7 +454,7 @@ mod tests {
             .router
             .clone()
             .oneshot(invoke_request(
-                r#"{"command":"player_source","args":{"titleId":"tmdb:movie:550"}}"#,
+                r#"{"command":"media_playback_plan","args":{"serverId":"server-1","itemId":"item-1"}}"#,
             ))
             .await
             .expect("response");
@@ -462,6 +462,127 @@ mod tests {
         let text = body_text(response).await;
         assert!(text.contains("NOT_IMPLEMENTED"), "unexpected body: {text}");
         assert!(text.contains("diagnosticsId"), "unexpected body: {text}");
+    }
+
+    const PUBLIC_DOMAIN_TITLE: &str = "builtin:night-of-the-living-dead-1968";
+
+    fn public_domain_payload() -> String {
+        format!(r#"{{"command":"player_source","args":{{"titleId":"{PUBLIC_DOMAIN_TITLE}"}}}}"#)
+    }
+
+    #[tokio::test]
+    async fn player_source_returns_the_public_domain_plan() {
+        let server = build_test_server("player-source");
+        let (status, plan) = invoke_json(&server, "alice", &public_domain_payload()).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {plan}");
+        assert_eq!(plan["titleId"], serde_json::json!(PUBLIC_DOMAIN_TITLE));
+        assert_eq!(plan["title"], serde_json::json!("Night of the Living Dead"));
+        assert_eq!(plan["year"], serde_json::json!(1968));
+        assert_eq!(plan["kind"], serde_json::json!("mp4"));
+        assert_eq!(plan["durationSec"], serde_json::json!(5717));
+        assert_eq!(plan["defaultVariantId"], serde_json::json!("original"));
+        let variants = plan["variants"].as_array().expect("variants");
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0]["id"], serde_json::json!("original"));
+        assert_eq!(variants[0]["decoder"], serde_json::json!("web"));
+        assert_eq!(variants[0]["url"], plan["url"]);
+        let url = plan["url"].as_str().expect("plan url");
+        assert!(url.starts_with("https://archive.org/download/"));
+        assert!(plan["licenseLabel"]
+            .as_str()
+            .expect("license label")
+            .contains("Public domain"));
+        assert!(plan.get("playSessionId").is_none());
+        assert!(plan.get("serverId").is_none());
+    }
+
+    #[tokio::test]
+    async fn player_source_plan_carries_no_upstream_token() {
+        let server = build_test_server("player-source-token");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(&public_domain_payload()))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        let lower = text.to_ascii_lowercase();
+        for needle in [
+            "token",
+            "api_key",
+            "apikey",
+            "access_token",
+            "authorization",
+            "secret",
+            "password",
+        ] {
+            assert!(
+                !lower.contains(needle),
+                "a returned plan must not carry {needle}: {text}"
+            );
+        }
+        let plan: serde_json::Value = serde_json::from_str(&text).expect("plan json");
+        let urls = std::iter::once(&plan["url"]).chain(
+            plan["variants"]
+                .as_array()
+                .expect("variants")
+                .iter()
+                .map(|variant| &variant["url"]),
+        );
+        for raw in urls {
+            let parsed = url::Url::parse(raw.as_str().expect("url")).expect("valid url");
+            assert!(parsed.username().is_empty(), "no userinfo in {parsed}");
+            assert!(parsed.password().is_none(), "no password in {parsed}");
+            assert!(parsed.query().is_none(), "no query string in {parsed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn player_source_requires_a_title_id() {
+        let server = build_test_server("player-source-input");
+        for payload in [
+            r#"{"command":"player_source","args":{}}"#,
+            r#"{"command":"player_source","args":{"titleId":null}}"#,
+            r#"{"command":"player_source","args":{"titleId":"   "}}"#,
+            r#"{"command":"player_source","args":{"titleId":42}}"#,
+        ] {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be a validation error: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn player_source_refuses_a_missing_or_reserved_subject() {
+        let server = build_test_server("player-source-subject");
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, &public_domain_payload()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn player_source_rejects_an_unknown_title() {
+        let server = build_test_server("player-source-unknown");
+        let (status, value) = invoke_json(
+            &server,
+            "alice",
+            r#"{"command":"player_source","args":{"titleId":"builtin:not-a-source"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["code"], serde_json::json!("PLAYBACK_REJECTED"));
+        assert!(value["diagnosticsId"].is_string());
     }
 
     #[tokio::test]
