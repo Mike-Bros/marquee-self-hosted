@@ -417,6 +417,7 @@ pub struct PstreamProxy {
     base: RwLock<Option<ProxyBase>>,
     permits: Arc<tokio::sync::Semaphore>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    loopback_enabled: bool,
     /// Challenge cookies live here while Marquee runs, shared by every stream.
     cookies: Arc<ChallengeCookieStore>,
     /// The challenge host the last request to an entry reached, if any.
@@ -438,9 +439,23 @@ impl PstreamProxy {
             base: RwLock::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             shutdown: Mutex::new(None),
+            loopback_enabled: true,
             cookies: Arc::new(ChallengeCookieStore::new()),
             challenges: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Gated construction for the self-hosted server: no loopback listener
+    /// is ever bound, so `ensure_base` and `proxy_url_for` fail closed
+    /// instead of opening an unauthenticated entry point beside the main
+    /// server. Probes that need the proxy answer unknown. Extension
+    /// commands are not on the web surface yet, and a future same-origin
+    /// extension stream route must replace this gate rather than
+    /// re-enabling the listener.
+    pub fn without_loopback_listener() -> Self {
+        let mut proxy = Self::new();
+        proxy.loopback_enabled = false;
+        proxy
     }
 
     /// The host scoped in-memory cookie store, shared with the browser check.
@@ -525,6 +540,11 @@ impl PstreamProxy {
     }
 
     async fn start(&self) -> AppResult<String> {
+        if !self.loopback_enabled {
+            return Err(AppError::media_playback_proxy(
+                "The extension stream proxy is unavailable.",
+            ));
+        }
         let token = crate::proxy::random_hex(32);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await

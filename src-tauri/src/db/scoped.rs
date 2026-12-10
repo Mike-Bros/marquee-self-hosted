@@ -1129,6 +1129,41 @@ fn season_playback_state(
     Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
 }
 
+/// One media server row for the caller's tenant, or none. The tenant id and
+/// the server id bind in the same statement, so another tenant's server
+/// answers as absent. The row carries no credential; the upstream token is
+/// read from the secret store only after this lookup succeeds.
+pub fn media_server(
+    conn: &Connection,
+    scope: Scope,
+    server_id: &str,
+) -> AppResult<Option<MediaServerRecord>> {
+    conn.query_row(
+        "SELECT id, kind, name, base_url, user_id, user_name, server_version,
+                movie_libraries, show_libraries, created_at, last_seen_at
+         FROM media_servers
+         WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![scope.tenant_id, server_id],
+        |row| {
+            Ok(MediaServerRecord {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                base_url: row.get(3)?,
+                user_id: row.get(4)?,
+                user_name: row.get(5)?,
+                server_version: row.get(6)?,
+                movie_libraries: row.get(7)?,
+                show_libraries: row.get(8)?,
+                created_at: row.get(9)?,
+                last_seen_at: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub fn list_media_servers(conn: &Connection, scope: Scope) -> AppResult<Vec<MediaServerRecord>> {
     let mut statement = conn.prepare(
         "SELECT id, kind, name, base_url, user_id, user_name, server_version,

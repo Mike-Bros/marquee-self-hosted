@@ -169,7 +169,7 @@ impl ProxyAuth {
     }
 }
 
-struct ProxyState {
+pub(crate) struct ProxyState {
     token: String,
     path_token: String,
     auth: ProxyAuth,
@@ -228,7 +228,7 @@ struct ProxySession {
     public_base: String,
     state: Arc<ProxyState>,
     shutdown: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for ProxySession {
@@ -289,8 +289,43 @@ impl ProxySession {
             base_url,
             state,
             shutdown: Some(shutdown),
-            task,
+            task: Some(task),
         })
+    }
+
+    /// Register the same forwarding state without binding a listener. The
+    /// self-hosted server uses this mode: the session is reachable only
+    /// through the authenticated main-server route, never through a
+    /// loopback port that bypasses the front proxy proof. The public base
+    /// is the same-origin route prefix for this server.
+    fn start_same_origin(
+        base_url: Url,
+        token: String,
+        auth: ProxyAuth,
+        client: reqwest::Client,
+        server_id: &str,
+    ) -> Self {
+        let state = Arc::new(ProxyState {
+            token,
+            path_token: random_hex(TOKEN_BYTES),
+            auth,
+            base: base_url.clone(),
+            port: 0,
+            client,
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            transcode: Mutex::new(None),
+            jellyfin_transcode: Mutex::new(None),
+        });
+        Self {
+            server_id: server_id.to_string(),
+            token: String::new(),
+            auth,
+            public_base: same_origin_base(server_id),
+            base_url,
+            state,
+            shutdown: None,
+            task: None,
+        }
     }
 
     fn public_base(&self) -> &str {
@@ -309,7 +344,9 @@ impl ProxySession {
         if let Some(signal) = self.shutdown.take() {
             let _ = signal.send(());
         }
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -319,12 +356,21 @@ impl Drop for ProxySession {
     }
 }
 
-/// One loopback proxy per media server. Each proxy has a random path token
-/// in its base URL, binds 127.0.0.1 on an ephemeral port and forwards only GET
-/// and HEAD media paths to that server's exact origin.
+/// The same-origin route prefix for one media server on the main server.
+fn same_origin_base(server_id: &str) -> String {
+    format!("/media/{server_id}")
+}
+
+/// One proxy session registry per media server. In loopback mode (the
+/// desktop default) each session binds 127.0.0.1 on an ephemeral port with
+/// a random path token and forwards only GET and HEAD media paths to that
+/// server's exact origin. In same-origin mode (the self-hosted server) no
+/// listener is bound: sessions hold only forwarding state, and the public
+/// base is the authenticated `/media/{server_id}` route prefix.
 pub struct ProxyManager {
     sessions: Mutex<HashMap<String, ProxySession>>,
     client: reqwest::Client,
+    loopback_enabled: bool,
 }
 
 impl Default for ProxyManager {
@@ -345,12 +391,27 @@ impl ProxyManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             client,
+            loopback_enabled: true,
         }
     }
 
-    /// Return this server's proxy base, starting a session if needed. The base
-    /// is safe to hand to the WebView: it carries only the one-time proxy token,
-    /// never the media server access token.
+    /// Same-origin registry for the self-hosted server. No session binds a
+    /// listener, so there is no loopback entry point beside the
+    /// authenticated main-server routes.
+    pub fn same_origin() -> Self {
+        let mut manager = Self::new();
+        manager.loopback_enabled = false;
+        manager
+    }
+
+    pub fn loopback_enabled(&self) -> bool {
+        self.loopback_enabled
+    }
+
+    /// Return this server's proxy base, starting a session if needed. In
+    /// loopback mode the base carries only the one-time proxy path token; in
+    /// same-origin mode it is the `/media/{server_id}` route prefix. Neither
+    /// form carries the media server access token.
     pub async fn ensure(
         &self,
         server_id: &str,
@@ -374,9 +435,21 @@ impl ProxyManager {
         let base = Url::parse(base_url).map_err(|_| {
             AppError::media_playback_proxy("The media server address is not valid.")
         })?;
-        let mut session =
-            ProxySession::start(base.clone(), token.to_string(), auth, self.client.clone()).await?;
-        session.server_id = server_id.to_string();
+        let mut session = if self.loopback_enabled {
+            let mut session =
+                ProxySession::start(base.clone(), token.to_string(), auth, self.client.clone())
+                    .await?;
+            session.server_id = server_id.to_string();
+            session
+        } else {
+            ProxySession::start_same_origin(
+                base.clone(),
+                token.to_string(),
+                auth,
+                self.client.clone(),
+                server_id,
+            )
+        };
         session.token = token.to_string();
         let public_base = session.public_base().to_string();
 
@@ -504,6 +577,33 @@ impl ProxyManager {
             sessions.clear();
         }
     }
+
+    /// The forwarding state for one registered server. The same-origin
+    /// route handler calls this only after the scoped server lookup has
+    /// shown that the request subject's tenant owns the server; this
+    /// lookup never decides ownership by itself.
+    pub(crate) fn state_for(&self, server_id: &str) -> Option<Arc<ProxyState>> {
+        let sessions = self.sessions.lock().ok()?;
+        sessions
+            .get(server_id)
+            .map(|session| Arc::clone(&session.state))
+    }
+
+    /// Ensure a session and return its public base with its forwarding
+    /// state, for the authenticated same-origin route.
+    pub(crate) async fn ensure_state(
+        &self,
+        server_id: &str,
+        base_url: &str,
+        token: &str,
+        kind: &str,
+    ) -> AppResult<(String, Arc<ProxyState>)> {
+        let base = self.ensure(server_id, base_url, token, kind).await?;
+        let state = self
+            .state_for(server_id)
+            .ok_or_else(|| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
+        Ok((base, state))
+    }
 }
 
 async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
@@ -519,9 +619,35 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             "Only GET and HEAD are proxied.",
         );
     }
-    let Some(rest) = request_path(request.uri().path(), &state) else {
+    let Some(rest) = request_path(request.uri().path(), &state).map(str::to_string) else {
         return plain(StatusCode::NOT_FOUND, "No proxy session matches this path.");
     };
+    let public_base = state.public_base();
+    forward_media_request(state, request, &rest, &public_base).await
+}
+
+/// Forward one GET or HEAD media request through a registered session. This
+/// is the shared core behind the loopback listener above and the
+/// authenticated same-origin route in the server: token query refusal, path
+/// allowlists, active transcode scope checks, upstream token injection,
+/// same-origin redirect confinement, concurrency permits and body caps all
+/// live here and run identically for both entry points. The caller picks
+/// `proxy_base`: the loopback base for the desktop listener, or the
+/// same-origin `/media/{server_id}` base for the server route. Playlist
+/// rewrites use that base, so rewritten child URLs never carry a credential
+/// and never leave the chosen origin.
+pub(crate) async fn forward_media_request(
+    state: Arc<ProxyState>,
+    request: Request,
+    rest: &str,
+    proxy_base: &str,
+) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Only GET and HEAD are proxied.",
+        );
+    }
     let query = request.uri().query();
     if query_has_token(query) {
         return plain(
@@ -658,7 +784,7 @@ async fn handle_proxy(State(state): State<Arc<ProxyState>>, request: Request) ->
             let Some(scope) = scope else {
                 return plain(StatusCode::BAD_GATEWAY, "The transcode session is gone.");
             };
-            return forward_playlist(response, head, permit, &state, scope).await;
+            return forward_playlist(response, head, permit, proxy_base, &state, scope).await;
         }
         return forward_response(response, head, permit).await;
     }
@@ -758,7 +884,7 @@ const TOKEN_QUERY_NAMES: &[&str] = &[
     "access_token",
 ];
 
-fn query_has_token(query: Option<&str>) -> bool {
+pub(crate) fn query_has_token(query: Option<&str>) -> bool {
     let Some(query) = query else {
         return false;
     };
@@ -1093,6 +1219,7 @@ async fn forward_playlist(
     response: reqwest::Response,
     head: bool,
     permit: OwnedSemaphorePermit,
+    proxy_base: &str,
     state: &ProxyState,
     scope: PlaylistScope<'_>,
 ) -> Response {
@@ -1135,7 +1262,7 @@ async fn forward_playlist(
         Ok(text) => text,
         Err(_) => return plain(StatusCode::BAD_GATEWAY, not_text),
     };
-    let rewritten = match rewrite_playlist(&text, &state.public_base(), &state.base, scope) {
+    let rewritten = match rewrite_playlist(&text, proxy_base, &state.base, scope) {
         Ok(rewritten) => rewritten,
         Err(()) => return plain(StatusCode::BAD_GATEWAY, outside),
     };
@@ -1509,6 +1636,34 @@ mod tests {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("client")
+    }
+
+    #[tokio::test]
+    async fn same_origin_manager_registers_without_a_listener() {
+        let manager = ProxyManager::same_origin();
+        assert!(!manager.loopback_enabled());
+        let base = manager
+            .ensure(
+                "jf_same_origin",
+                "http://127.0.0.1:8096",
+                "tok-secret-123",
+                "jellyfin",
+            )
+            .await
+            .expect("same origin session");
+        assert_eq!(base, "/media/jf_same_origin");
+        assert!(!base.contains("tok-secret-123"));
+        assert!(manager.state_for("jf_same_origin").is_some());
+        let again = manager
+            .ensure(
+                "jf_same_origin",
+                "http://127.0.0.1:8096",
+                "tok-secret-123",
+                "jellyfin",
+            )
+            .await
+            .expect("same origin session again");
+        assert_eq!(again, base);
     }
 
     #[tokio::test]

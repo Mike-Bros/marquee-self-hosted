@@ -57,8 +57,12 @@ impl AppState {
             plex: PlexService::new(),
             extensions: ExtensionService::new(db.clone()),
             stremio: StremioService::new(db.clone(), version),
-            proxy: ProxyManager::new(),
-            pstream_proxy: Arc::new(PstreamProxy::new()),
+            // The sibling server binds no loopback proxy listeners. Media
+            // sessions live in the same-origin registry behind the main
+            // authenticated routes, and the extension stream proxy fails
+            // closed until a same-origin route replaces it.
+            proxy: ProxyManager::same_origin(),
+            pstream_proxy: Arc::new(PstreamProxy::without_loopback_listener()),
             images,
             version,
         })

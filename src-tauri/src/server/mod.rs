@@ -2,6 +2,7 @@ pub mod config;
 pub mod console;
 pub mod dispatch;
 pub mod front_proxy;
+pub mod media_proxy;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,12 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
     Router::new()
         .route("/api/invoke", post(invoke_handler))
         .route("/healthz", get(healthz))
+        .route("/media", any(media_proxy::media_handler))
+        .route("/media/{server_id}", any(media_proxy::media_handler))
+        .route(
+            "/media/{server_id}/{*rest}",
+            any(media_proxy::media_handler),
+        )
         .fallback(any(static_handler))
         .layer(axum::middleware::from_fn_with_state(
             front_proxy,
@@ -36,7 +43,7 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
         .with_state(Arc::new(state))
 }
 
-fn status_for(code: ErrorCode) -> StatusCode {
+pub(super) fn status_for(code: ErrorCode) -> StatusCode {
     match code {
         ErrorCode::Validation => StatusCode::BAD_REQUEST,
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
@@ -47,7 +54,7 @@ fn status_for(code: ErrorCode) -> StatusCode {
     }
 }
 
-fn error_response(error: AppError) -> Response {
+pub(super) fn error_response(error: AppError) -> Response {
     let status = status_for(error.code);
     (status, Json(error)).into_response()
 }
@@ -218,7 +225,7 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-fn percent_decode(value: &str) -> Option<String> {
+pub(super) fn percent_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
