@@ -258,6 +258,7 @@ mod tests {
     struct TestServer {
         router: Router,
         root: PathBuf,
+        app: Arc<AppState>,
     }
 
     fn build_test_server(name: &str) -> TestServer {
@@ -287,15 +288,16 @@ mod tests {
                 crate::security::keyring::Credential::from_key(key).expect("test credential"),
             );
         }
+        let app = Arc::new(app_state);
         let state = ServerState {
-            app: Arc::new(app_state),
+            app: Arc::clone(&app),
             dist_dir: dist,
         };
         let router = router(
             state,
             FrontProxyConfig::from_secret(Some(TEST_PROOF.to_string())),
         );
-        TestServer { router, root }
+        TestServer { router, root, app }
     }
 
     impl Drop for TestServer {
@@ -331,6 +333,49 @@ mod tests {
             .await
             .expect("body");
         String::from_utf8_lossy(bytes.as_ref()).to_string()
+    }
+
+    async fn invoke_json(
+        server: &TestServer,
+        subject: &str,
+        payload: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as(subject, payload))
+            .await
+            .expect("response");
+        let status = response.status();
+        let text = body_text(response).await;
+        let value =
+            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+        (status, value)
+    }
+
+    /// Seed one shared series title the way the scoped tests do, and return
+    /// its boundary id. Title metadata is global; user rows stay scoped.
+    fn seed_series_title(server: &TestServer) -> String {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles (kind, title, sort_title, fetched_at, updated_at)
+                     VALUES ('series', 'Scoped Show', 'scoped show', 0, 0)",
+                    [],
+                )?;
+                let title_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                       (title_id, source, external_id, kind, is_primary, updated_at)
+                     VALUES (?1, 'tmdb', '900', 'tv', 1, 0)",
+                    [title_id],
+                )?;
+                Ok(())
+            })
+            .expect("seed series title");
+        "tmdb:tv:900".to_string()
     }
 
     #[tokio::test]
@@ -836,5 +881,241 @@ mod tests {
         assert_eq!(payload["toDate"], serde_json::json!("2026-11-27"));
         assert_eq!(payload["source"], serde_json::json!("TMDB"));
         assert_eq!(payload["demo"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn state_write_commands_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("state-write-subject");
+        let commands = [
+            r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"watching"}}}"#,
+            r#"{"command":"library_remove","args":{"titleId":"tmdb:tv:900"}}"#,
+            r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":10,"durationSec":100}}}"#,
+            r#"{"command":"history_clear","args":{}}"#,
+        ];
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            for payload in commands {
+                let (status, value) = invoke_json(&server, subject, payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused for {payload}: {value}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn library_upsert_is_scoped_and_unknown_titles_answer_not_found() {
+        let server = build_test_server("library-upsert-scope");
+        let _boundary = seed_series_title(&server);
+
+        // A tenant or user id in the body must never select the target.
+        let alice_upsert = r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"watching","rating":9,"favorite":true,"notes":"Alice note","tenantId":999,"userId":999}}}"#;
+        let (status, entry) = invoke_json(&server, "alice", alice_upsert).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {entry}");
+        assert_eq!(entry["titleId"], serde_json::json!("tmdb:tv:900"));
+        assert_eq!(entry["status"], serde_json::json!("watching"));
+        assert_eq!(entry["rating"], serde_json::json!(9.0));
+        assert_eq!(entry["favorite"], serde_json::json!(true));
+        assert_eq!(entry["notes"], serde_json::json!("Alice note"));
+
+        let list = r#"{"command":"library_list","args":{"input":null}}"#;
+        let (status, entries) = invoke_json(&server, "alice", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("list").len(), 1);
+        assert_eq!(entries[0]["status"], serde_json::json!("watching"));
+
+        let (status, entries) = invoke_json(&server, "bob", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("list").len(), 0);
+
+        // Bob writes his own row for the same global title. Alice is unchanged.
+        let bob_upsert = r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"planned","rating":1}}}"#;
+        let (status, _) = invoke_json(&server, "bob", bob_upsert).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, entries) = invoke_json(&server, "alice", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries[0]["status"], serde_json::json!("watching"));
+        assert_eq!(entries[0]["rating"], serde_json::json!(9.0));
+
+        // An unknown title answers as not found and writes nothing.
+        let unknown = r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:404404","status":"watching"}}}"#;
+        let (status, value) = invoke_json(&server, "bob", unknown).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        let (status, entries) = invoke_json(&server, "bob", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("list").len(), 1);
+        assert_eq!(entries[0]["status"], serde_json::json!("planned"));
+    }
+
+    #[tokio::test]
+    async fn library_upsert_requires_an_input_and_valid_values() {
+        let server = build_test_server("library-upsert-input");
+        let payloads = [
+            r#"{"command":"library_upsert","args":{}}"#,
+            r#"{"command":"library_upsert","args":{"input":null}}"#,
+            r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900"}}}"#,
+            r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"bogus"}}}"#,
+            r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"watching","rating":11}}}"#,
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be a validation error: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn library_remove_is_scoped_and_cross_tenant_answers_not_found() {
+        let server = build_test_server("library-remove-scope");
+        let _boundary = seed_series_title(&server);
+        let upsert = r#"{"command":"library_upsert","args":{"input":{"titleId":"tmdb:tv:900","status":"watching"}}}"#;
+        let (status, _) = invoke_json(&server, "alice", upsert).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let list = r#"{"command":"library_list","args":{"input":null}}"#;
+        let remove = r#"{"command":"library_remove","args":{"titleId":"tmdb:tv:900"}}"#;
+        let (status, value) = invoke_json(&server, "bob", remove).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        let (status, entries) = invoke_json(&server, "alice", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            entries.as_array().expect("list").len(),
+            1,
+            "alice keeps her row after bob remove attempt"
+        );
+
+        for payload in [
+            r#"{"command":"library_remove","args":{}}"#,
+            r#"{"command":"library_remove","args":{"titleId":""}}"#,
+            r#"{"command":"library_remove","args":{"titleId":123}}"#,
+        ] {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be a validation error: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+
+        let (status, value) = invoke_json(&server, "alice", remove).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        assert_eq!(value, serde_json::Value::Null);
+        let (status, entries) = invoke_json(&server, "alice", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("list").len(), 0);
+
+        let (status, value) = invoke_json(&server, "alice", remove).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn progress_set_is_scoped_and_unknown_titles_answer_not_found() {
+        let server = build_test_server("progress-scope");
+        let _boundary = seed_series_title(&server);
+
+        let alice_set = r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":30,"durationSec":100,"completed":false,"tenantId":999}}}"#;
+        let (status, progress) = invoke_json(&server, "alice", alice_set).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {progress}");
+        assert_eq!(progress["positionSec"], serde_json::json!(30));
+        assert_eq!(progress["durationSec"], serde_json::json!(100));
+        assert_eq!(progress["percent"], serde_json::json!(30));
+
+        let bob_set = r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":90,"durationSec":100,"completed":false}}}"#;
+        let (status, _) = invoke_json(&server, "bob", bob_set).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let continue_list = r#"{"command":"continue_list","args":{"input":null}}"#;
+        let (status, entries) = invoke_json(&server, "alice", continue_list).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = entries.as_array().expect("continue list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["progress"]["percent"],
+            serde_json::json!(30),
+            "bob progress must not change alice progress"
+        );
+
+        let (status, entries) = invoke_json(&server, "bob", continue_list).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = entries.as_array().expect("continue list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["progress"]["percent"], serde_json::json!(90));
+
+        let unknown = r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:404404","positionSec":10,"durationSec":100}}}"#;
+        let (status, value) = invoke_json(&server, "bob", unknown).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        let (status, entries) = invoke_json(&server, "alice", continue_list).await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = entries.as_array().expect("continue list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["progress"]["percent"], serde_json::json!(30));
+    }
+
+    #[tokio::test]
+    async fn progress_set_requires_an_input_and_non_negative_values() {
+        let server = build_test_server("progress-input");
+        let payloads = [
+            r#"{"command":"progress_set","args":{}}"#,
+            r#"{"command":"progress_set","args":{"input":null}}"#,
+            r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900"}}}"#,
+            r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":-1,"durationSec":100}}}"#,
+            r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":10,"durationSec":-1}}}"#,
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be a validation error: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn history_clear_is_scoped_to_the_caller() {
+        let server = build_test_server("history-clear-scope");
+        let _boundary = seed_series_title(&server);
+
+        let complete = r#"{"command":"progress_set","args":{"input":{"titleId":"tmdb:tv:900","positionSec":100,"durationSec":100,"completed":true}}}"#;
+        let (status, _) = invoke_json(&server, "alice", complete).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let history = r#"{"command":"history_list","args":{"input":null}}"#;
+        let clear = r#"{"command":"history_clear","args":{}}"#;
+
+        let (status, entries) = invoke_json(&server, "bob", history).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("history").len(), 0);
+
+        // Bob clearing his own empty history must leave Alice history intact.
+        let (status, value) = invoke_json(&server, "bob", clear).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        assert_eq!(value["cleared"], serde_json::json!(0));
+        let (status, entries) = invoke_json(&server, "alice", history).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("history").len(), 1);
+
+        let (status, value) = invoke_json(&server, "alice", clear).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        assert_eq!(value["cleared"], serde_json::json!(1));
+        let (status, entries) = invoke_json(&server, "alice", history).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entries.as_array().expect("history").len(), 0);
+
+        let (status, value) = invoke_json(&server, "alice", clear).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        assert_eq!(value["cleared"], serde_json::json!(0));
     }
 }

@@ -1,7 +1,8 @@
 // Command dispatch for POST /api/invoke. The headless server implements the
-// bootstrap, settings and library read commands against the copied core. Every
-// other command name returns the structured NOT_IMPLEMENTED error so callers
-// can tell an unimplemented route from a failure.
+// bootstrap, settings, library read and per-user state write commands against
+// the copied core. Every other command name returns the structured
+// NOT_IMPLEMENTED error so callers can tell an unimplemented route from a
+// failure.
 //
 // Identity comes only from the Remote-User subject that the front proxy
 // middleware verified. It is resolved to one user and tenant before any
@@ -16,7 +17,8 @@ use crate::db::scoped::{self, Scope};
 use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
     summary_from_row, Bootstrap, BrowseInput, BrowsePage, CalendarInput, CalendarPayload,
-    ContinueListInput, HistoryListInput, HomePayload, LibraryListInput, MediaServerSummary,
+    ContinueListInput, HistoryClearResult, HistoryListInput, HomePayload, LibraryEntryDto,
+    LibraryListInput, LibraryUpsertInput, MediaServerSummary, ProgressSetInput, ProgressSummary,
     ProviderDto, SearchInput, SearchPage, SeasonDetailDto, SeasonDetailInput, Section, SourceState,
     TitleDetail, TitleDetailInput, TitleSummary,
 };
@@ -56,8 +58,12 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "settings_get" => to_value(settings_get(state, scope).await?),
         "settings_update" => to_value(settings_update(state, scope, &args).await?),
         "library_list" => to_value(library_list(state, scope, &args).await?),
+        "library_upsert" => to_value(library_upsert(state, scope, &args).await?),
+        "library_remove" => to_value(library_remove(state, scope, &args).await?),
         "continue_list" => to_value(continue_list(state, scope, &args).await?),
+        "progress_set" => to_value(progress_set(state, scope, &args).await?),
         "history_list" => to_value(history_list(state, scope, &args).await?),
+        "history_clear" => to_value(history_clear(state, scope).await?),
         "catalog_home" => to_value(catalog_home(state, scope).await?),
         "catalog_search" => to_value(catalog_search(state, scope, &args).await?),
         "catalog_browse" => to_value(catalog_browse(state, scope, &args).await?),
@@ -218,6 +224,63 @@ async fn history_list(
         .db
         .run(move |conn| scoped::history_list(conn, scope, &settings, input.unwrap_or_default()))
         .await
+}
+
+async fn library_upsert(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<LibraryEntryDto> {
+    let input: LibraryUpsertInput = required_input(args, "input")?;
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    state
+        .db
+        .run(move |conn| scoped::library_upsert(conn, scope, &settings, input))
+        .await
+}
+
+async fn library_remove(state: &AppState, scope: Scope, args: &Value) -> AppResult<()> {
+    let title_id = required_string(args, "titleId")?;
+    state
+        .db
+        .run(move |conn| scoped::library_remove(conn, scope, &title_id))
+        .await
+}
+
+async fn progress_set(state: &AppState, scope: Scope, args: &Value) -> AppResult<ProgressSummary> {
+    let input: ProgressSetInput = required_input(args, "input")?;
+    state
+        .db
+        .run(move |conn| scoped::progress_set(conn, scope, input))
+        .await
+}
+
+async fn history_clear(state: &AppState, scope: Scope) -> AppResult<HistoryClearResult> {
+    state
+        .db
+        .run(move |conn| scoped::history_clear(conn, scope))
+        .await
+}
+
+fn required_string(args: &Value, key: &str) -> AppResult<String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Err(AppError::validation(format!(
+            "The {key} argument is required."
+        ))),
+        Some(value) => {
+            let text: String = serde_json::from_value(value.clone())
+                .map_err(|_| AppError::validation(format!("The {key} argument is invalid.")))?;
+            if text.trim().is_empty() {
+                return Err(AppError::validation(format!(
+                    "The {key} argument is required."
+                )));
+            }
+            Ok(text)
+        }
+    }
 }
 
 fn required_input<T>(args: &Value, key: &str) -> AppResult<T>
