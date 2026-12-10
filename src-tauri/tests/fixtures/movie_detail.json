@@ -1,0 +1,172 @@
+{
+  "id": 550,
+  "title": "Fight Club",
+  "original_title": "Fight Club",
+  "overview": "An insomniac office worker and a soap salesman build an underground fight club.",
+  "tagline": "Mischief. Mayhem. Soap.",
+  "runtime": 139,
+  "status": "Released",
+  "release_date": "1999-10-15",
+  "poster_path": "/poster.jpg",
+  "backdrop_path": "/backdrop.jpg",
+  "vote_average": 8.4,
+  "vote_count": 30000,
+  "popularity": 80.5,
+  "adult": false,
+  "original_language": "en",
+  "genres": [
+    { "id": 18, "name": "Drama" },
+    { "id": 53, "name": "Thriller" }
+  ],
+  "credits": {
+    "cast": [
+      {
+        "id": 819,
+        "name": "Edward Norton",
+        "character": "The Narrator",
+        "profile_path": "/norton.jpg",
+        "order": 0
+      },
+      {
+        "id": 287,
+        "name": "Brad Pitt",
+        "character": "Tyler Durden",
+        "profile_path": "/pitt.jpg",
+        "order": 1
+      }
+    ],
+    "crew": [
+      {
+        "id": 7467,
+        "name": "David Fincher",
+        "job": "Director",
+        "department": "Directing",
+        "profile_path": "/fincher.jpg"
+      }
+    ]
+  },
+  "videos": {
+    "results": [
+      {
+        "id": "video-1",
+        "name": "Official Trailer",
+        "key": "BdJKm16Co6M",
+        "site": "YouTube",
+        "type": "Trailer",
+        "official": true,
+        "iso_639_1": "en"
+      }
+    ]
+  },
+  "external_ids": {
+    "imdb_id": "tt0137523",
+    "tvdb_id": 81189,
+    "wikidata_id": "Q190050"
+  },
+  "watch/providers": {
+    "id": 550,
+    "results": {
+      "US": {
+        "link": "https://www.themoviedb.org/movie/550-fight-club/watch?locale=US",
+        "flatrate": [
+          {
+            "provider_id": 384,
+            "provider_name": "HBO Max",
+            "logo_path": "/max.png",
+            "display_priority": 4
+          }
+        ],
+        "free": [
+          {
+            "provider_id": 683,
+            "provider_name": "Freevee",
+            "logo_path": "/freevee.png",
+            "display_priority": 12
+          }
+        ],
+        "ads": [
+          {
+            "provider_id": 73,
+            "provider_name": "Tubi",
+            "logo_path": "/tubi.png",
+            "display_priority": 20
+          }
+        ],
+        "rent": [
+          {
+            "provider_id": 2,
+            "provider_name": "Apple TV",
+            "logo_path": "/apple.png",
+            "display_priority": 1
+          },
+          {
+            "provider_id": 3,
+            "provider_name": "Google Play Movies",
+            "logo_path": "/google.png",
+            "display_priority": 3
+          }
+        ],
+        "buy": [
+          {
+            "provider_id": 2,
+            "provider_name": "Apple TV",
+            "logo_path": "/apple.png",
+            "display_priority": 1
+          },
+          {
+            "provider_id": 3,
+            "provider_name": "Google Play Movies",
+            "logo_path": "/google.png",
+            "display_priority": 3
+          }
+        ]
+      }
+    }
+  },
+  "recommendations": {
+    "page": 1,
+    "results": [
+      {
+        "id": 807,
+        "title": "Se7en",
+        "original_title": "Se7en",
+        "overview": "Two detectives hunt a serial killer.",
+        "poster_path": "/se7en.jpg",
+        "backdrop_path": "/se7en-backdrop.jpg",
+        "vote_average": 8.4,
+        "vote_count": 20000,
+        "popularity": 60.0,
+        "adult": false,
+        "release_date": "1995-09-22",
+        "original_language": "en",
+        "genre_ids": [80, 53]
+      },
+      {
+        "id": 900,
+        "title": "A Recommendation With No Date",
+        "poster_path": null,
+        "vote_average": 6.0,
+        "vote_count": 10,
+        "popularity": 1.0,
+        "adult": false,
+        "genre_ids": [18]
+      }
+    ],
+    "total_pages": 1,
+    "total_results": 2
+  },
+  "images": {
+    "logos": [
+      {
+        "file_path": "/logo.png",
+        "iso_639_1": "en",
+        "vote_average": 5.0
+      },
+      {
+        "file_path": "/other-logo.png",
+        "iso_639_1": "de",
+        "vote_average": 9.0
+      }
+    ]
+  }
+}

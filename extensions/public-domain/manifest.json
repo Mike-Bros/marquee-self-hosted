@@ -1,0 +1,34 @@
+{
+  "id": "app.marquee.public-domain",
+  "name": "Public Domain",
+  "version": "1.0.0",
+  "apiVersion": "1.0",
+  "kind": "provider",
+  "entry": "index.js",
+  "capabilities": ["catalog", "metadata", "availability", "stream"],
+  "metadata": {
+    "description": "A small legal sample: Night of the Living Dead, the Sintel trailer and Flower, with their licenses shown.",
+    "icon": "icon.svg",
+    "homepage": "https://archive.org/details/night-of-the-living-dead-1968_202508"
+  },
+  "availability": {
+    "regions": ["US", "GB", "CA"]
+  },
+  "stream": {
+    "kinds": ["mp4"]
+  },
+  "legal": {
+    "kind": "public-domain",
+    "attribution": "Internet Archive, W3C media examples and MDN Web Docs. Each item carries its own license."
+  },
+  "permissions": {
+    "network": false,
+    "mediaOrigins": [
+      "https://archive.org",
+      "https://*.archive.org",
+      "https://media.w3.org",
+      "https://interactive-examples.mdn.mozilla.net"
+    ],
+    "storageKb": 256
+  }
+}

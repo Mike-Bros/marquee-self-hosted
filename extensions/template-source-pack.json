@@ -1,0 +1,28 @@
+{
+  "version": "1.0.0",
+  "sources": [
+    {
+      "id": "app.marquee.source-template",
+      "name": "Source template",
+      "version": "1.0.0",
+      "description": "A complete worked example of what a source has to return. Stage 1 takes a TMDB id plus season and episode and returns an embed link. Stage 2 turns that link into playable files, with a header that routes through the loopback proxy and a caption track. Every host is a verified public-domain or Creative Commons origin. The caption file is MDN's friday.vtt, a stand-in that exercises the caption path; it does not match the video.",
+      "hosts": [
+        "https://archive.org",
+        "https://*.archive.org",
+        "https://media.w3.org",
+        "https://interactive-examples.mdn.mozilla.net"
+      ],
+      "kinds": [
+        "mp4",
+        "hls"
+      ],
+      "meta": {
+        "fourK": false,
+        "dualAudio": false,
+        "subtitles": true,
+        "ads": false
+      },
+      "code": "globalThis.marquee = {\n  // Stage 1. Marquee hands you the ids, never a URL.\n  //   args.tmdbId   number   the TMDB id of the title\n  //   args.type     \"movie\" | \"series\"\n  //   args.season   number   series only\n  //   args.episode  number   series only\n  //   args.imdbId   string   present when the catalogue knows it\n  // Return the embed link that holds the file. A real source searches its\n  // own site here; the link is whatever page the file lives on.\n  \"pstream.resolve\": function (args) {\n    var type = args && args.type;\n    var season = args && args.season;\n    var episode = args && args.episode;\n\n    if (type === \"movie\") {\n      return {\n        streams: [],\n        embeds: [\"https://archive.org/details/night-of-the-living-dead-1968_202508\"]\n      };\n    }\n\n    if (type === \"series\") {\n      // Season and episode reach this function. Pick the page for that\n      // episode; this table is the whole point of taking them.\n      var pages = {\n        \"1:1\": \"https://archive.org/details/Sintel\",\n        \"1:2\": \"https://archive.org/details/night-of-the-living-dead-1968_202508\"\n      };\n      var key = String(season) + \":\" + String(episode);\n      return { streams: [], embeds: [pages[key] || pages[\"1:1\"]] };\n    }\n\n    return { streams: [], embeds: [] };\n  },\n\n  // Stage 2. Marquee sends the index of a link from stage 1; the URL in\n  // args.url is one your own resolve returned. Return the playable file.\n  //\n  //   url        string  the link stage 1 produced\n  //   kind       \"mp4\" | \"hls\"  must be declared in the pack's \"kinds\"\n  //   headers    object  allowlisted keys only: accept, accept-language,\n  //                      referer, origin, user-agent. Any header routes the\n  //                      stream through the loopback proxy, so the page\n  //                      never sends one itself.\n  //   captions   array   { url, lang, label }. A .vtt passes through and an\n  //                      .srt is converted to WebVTT by the proxy. The URL\n  //                      must be inside the pack's \"hosts\".\n  \"pstream.embed\": function (args) {\n    var url = args && args.url;\n\n    // MDN's friday.vtt is a stand-in that exercises the caption path from\n    // end to end. It does not match the video; a real source returns the\n    // caption file for the title it is playing.\n    var captions = [\n      {\n        url: \"https://interactive-examples.mdn.mozilla.net/media/examples/friday.vtt\",\n        lang: \"en\",\n        label: \"English\"\n      }\n    ];\n\n    if (url === \"https://archive.org/details/night-of-the-living-dead-1968_202508\") {\n      return {\n        streams: [\n          {\n            // A header makes this stream route through the loopback proxy.\n            url: \"https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4\",\n            kind: \"mp4\",\n            headers: { referer: \"https://archive.org/\" },\n            captions: []\n          }\n        ],\n        embeds: []\n      };\n    }\n\n    if (url === \"https://archive.org/details/Sintel\") {\n      return {\n        streams: [\n          {\n            // Two streams become two entries in the player's quality menu.\n            url: \"https://media.w3.org/2010/05/sintel/trailer.mp4\",\n            kind: \"mp4\",\n            headers: { referer: \"https://media.w3.org/\" },\n            captions: captions\n          },\n          {\n            // No headers, so this one loads directly instead of proxied.\n            url: \"https://archive.org/download/Sintel/sintel-2048-surround_512kb.mp4\",\n            kind: \"mp4\",\n            headers: {},\n            captions: captions\n          }\n        ],\n        embeds: []\n      };\n    }\n\n    return { streams: [], embeds: [] };\n  }\n};\n"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "version": "1.0.0",
+  "sources": [
+    {
+      "id": "app.marquee.aether-embed-sample",
+      "name": "Two-stage embed sample",
+      "version": "1.0.0",
+      "description": "Shows the shape a P-Stream family source needs before Marquee can play it. pstream.resolve returns an embed link the way a real sourcerer does, and pstream.embed turns that link into a playable file. Both stages are required for a link-only source to play in Marquee; resolve alone only offers a browser handoff. Every host here is a verified public-domain origin.",
+      "hosts": [
+        "https://archive.org",
+        "https://*.archive.org",
+        "https://media.w3.org"
+      ],
+      "kinds": ["mp4", "hls"],
+      "meta": {
+        "fourK": false,
+        "dualAudio": false,
+        "subtitles": false,
+        "ads": false
+      },
+      "code": "globalThis.marquee = { \"pstream.resolve\": function (args) { var type = args && args.type; if (type !== \"movie\" && type !== \"series\") return { streams: [], embeds: [] }; return { streams: [], embeds: [\"https://archive.org/details/night-of-the-living-dead-1968_202508\"] }; }, \"pstream.embed\": function (args) { var url = args && args.url; if (typeof url !== \"string\" || url.indexOf(\"https://archive.org/details/\") !== 0) return { streams: [], embeds: [] }; return { streams: [{ url: \"https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4\", kind: \"mp4\", headers: {}, captions: [] }], embeds: [] }; } };"
+    }
+  ]
+}

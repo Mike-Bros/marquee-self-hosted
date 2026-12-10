@@ -1,0 +1,25 @@
+{
+  "version": "1.0.0",
+  "sources": [
+    {
+      "id": "app.marquee.aether-legal-sample",
+      "name": "Legal public-domain sample",
+      "version": "1.0.0",
+      "description": "Three verified public-domain and Creative Commons streams. Each URL was checked against the origin and serves video/mp4. No scraping, no debrid, no third-party title catalogue.",
+      "hosts": [
+        "https://archive.org",
+        "https://*.archive.org",
+        "https://media.w3.org",
+        "https://interactive-examples.mdn.mozilla.net"
+      ],
+      "kinds": ["mp4"],
+      "meta": {
+        "fourK": false,
+        "dualAudio": false,
+        "subtitles": false,
+        "ads": false
+      },
+      "code": "globalThis.marquee = { \"pstream.resolve\": function (args) { var type = args && args.type; var id = args && args.id; if (type && type !== 'movie' && type !== 'series') return { streams: [], embeds: [] }; var all = [ { url: 'https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4', kind: 'mp4', headers: {}, captions: [] }, { url: 'https://media.w3.org/2010/05/sintel/trailer.mp4', kind: 'mp4', headers: {}, captions: [] }, { url: 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4', kind: 'mp4', headers: {}, captions: [] } ]; var streams = id ? all.filter(function (item) { return item.url.indexOf(String(id)) !== -1; }) : all; return { streams: streams, embeds: [] }; } };"
+    }
+  ]
+}

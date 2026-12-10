@@ -1,0 +1,68 @@
+{
+  "id": 550,
+  "results": {
+    "US": {
+      "link": "https://www.themoviedb.org/movie/550-fight-club/watch?locale=US",
+      "flatrate": [
+        {
+          "provider_id": 384,
+          "provider_name": "HBO Max",
+          "logo_path": "/max.png",
+          "display_priority": 4
+        }
+      ],
+      "free": [
+        {
+          "provider_id": 683,
+          "provider_name": "Freevee",
+          "logo_path": "/freevee.png",
+          "display_priority": 12
+        }
+      ],
+      "ads": [
+        {
+          "provider_id": 73,
+          "provider_name": "Tubi",
+          "logo_path": "/tubi.png",
+          "display_priority": 20
+        }
+      ],
+      "rent": [
+        {
+          "provider_id": 2,
+          "provider_name": "Apple TV",
+          "logo_path": "/apple.png",
+          "display_priority": 1
+        },
+        {
+          "provider_id": 3,
+          "provider_name": "Google Play Movies",
+          "logo_path": "/google.png",
+          "display_priority": 3
+        }
+      ],
+      "buy": [
+        {
+          "provider_id": 2,
+          "provider_name": "Apple TV",
+          "logo_path": "/apple.png",
+          "display_priority": 1
+        },
+        {
+          "provider_id": 3,
+          "provider_name": "Google Play Movies",
+          "logo_path": "/google.png",
+          "display_priority": 3
+        }
+      ],
+      "channel": [
+        {
+          "provider_id": 999,
+          "provider_name": "Unknown Channel",
+          "logo_path": null,
+          "display_priority": 99
+        }
+      ]
+    }
+  }
+}

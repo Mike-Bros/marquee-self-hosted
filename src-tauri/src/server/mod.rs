@@ -1,0 +1,439 @@
+pub mod config;
+pub mod dispatch;
+pub mod front_proxy;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Extension, Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+
+use crate::error::{AppError, ErrorCode};
+use crate::state::AppState;
+use dispatch::InvokeRequest;
+use front_proxy::{require_front_proxy, FrontProxyConfig, RemoteUser};
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub app: Arc<AppState>,
+    pub dist_dir: PathBuf,
+}
+
+pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
+    Router::new()
+        .route("/api/invoke", post(invoke_handler))
+        .route("/healthz", get(healthz))
+        .fallback(any(static_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            front_proxy,
+            require_front_proxy,
+        ))
+        .with_state(Arc::new(state))
+}
+
+fn status_for(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::Validation => StatusCode::BAD_REQUEST,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+        ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+        ErrorCode::DbBusy => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn error_response(error: AppError) -> Response {
+    let status = status_for(error.code);
+    (status, Json(error)).into_response()
+}
+
+async fn invoke_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(_subject): Extension<RemoteUser>,
+    request: Request,
+) -> Response {
+    let bytes = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(AppError::validation(
+                "The invoke request body could not be read.",
+            ));
+        }
+    };
+    let parsed: InvokeRequest = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return error_response(AppError::validation(
+                "The invoke request must be JSON with command and args.",
+            ));
+        }
+    };
+    if parsed.command.trim().is_empty() {
+        return error_response(AppError::validation("A command name is required."));
+    }
+    match dispatch::dispatch(&state.app, parsed).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn healthz(Extension(_subject): Extension<RemoteUser>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn static_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(_subject): Extension<RemoteUser>,
+    request: Request,
+) -> Response {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(AppError::validation(
+                "Only GET and HEAD requests can load static files.",
+            )),
+        )
+            .into_response();
+    }
+    let raw_path = request.uri().path().to_string();
+    let decoded = match percent_decode(&raw_path) {
+        Some(decoded) => decoded,
+        None => {
+            return error_response(AppError::validation("The request path is invalid."));
+        }
+    };
+    match resolve_static_path(&state.dist_dir, &decoded) {
+        StaticResolution::File(path) => serve_file(&path, &method, &decoded).await,
+        StaticResolution::Index => {
+            let index = state.dist_dir.join("index.html");
+            serve_file(&index, &method, "index.html").await
+        }
+        StaticResolution::NotFound => {
+            error_response(AppError::not_found("That file was not found."))
+        }
+    }
+}
+
+enum StaticResolution {
+    File(PathBuf),
+    Index,
+    NotFound,
+}
+
+fn resolve_static_path(dist_dir: &Path, decoded_path: &str) -> StaticResolution {
+    let relative = decoded_path.trim_start_matches('/');
+    if relative.is_empty() {
+        return StaticResolution::Index;
+    }
+    let mut joined = dist_dir.to_path_buf();
+    let mut last_segment = String::new();
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains('\\') || segment.contains('\0') {
+            return StaticResolution::NotFound;
+        }
+        last_segment = segment.to_string();
+        joined.push(segment);
+    }
+    if joined.is_file() {
+        return StaticResolution::File(joined);
+    }
+    if joined.is_dir() {
+        let index = joined.join("index.html");
+        if index.is_file() {
+            return StaticResolution::File(index);
+        }
+    }
+    if last_segment.contains('.') {
+        StaticResolution::NotFound
+    } else {
+        StaticResolution::Index
+    }
+}
+
+async fn serve_file(path: &Path, method: &Method, requested: &str) -> Response {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(AppError::internal(
+                "The static files are missing or unreadable.",
+            ));
+        }
+    };
+    let content_type = mime_for(path);
+    let cache = if requested.ends_with("index.html") || requested == "/" {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+    let builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    if *method == Method::HEAD {
+        return builder.body(Body::empty()).unwrap_or_else(|_| {
+            error_response(AppError::internal("A static response could not be built."))
+        });
+    }
+    match builder.body(Body::from(bytes)) {
+        Ok(response) => response,
+        Err(_) => error_response(AppError::internal("A static response could not be built.")),
+    }
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "ts" => "video/mp2t",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body as TestBody;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    const TEST_PROOF: &str = "test-proxy-proof-value";
+
+    struct TestServer {
+        router: Router,
+        root: PathBuf,
+    }
+
+    fn build_test_server(name: &str) -> TestServer {
+        let root = std::env::temp_dir().join(format!(
+            "marquee-self-hosted-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist = root.join("dist");
+        std::fs::create_dir_all(dist.join("assets")).expect("dist dir");
+        std::fs::write(dist.join("index.html"), "<html>shell</html>").expect("index");
+        std::fs::write(dist.join("assets/app.js"), "console.log(1);").expect("asset");
+
+        let db = crate::db::Db::open_in_memory().expect("memory db");
+        let images =
+            crate::image_cache::ImageCache::new(root.join("images"), "0.1.0").expect("images");
+        let app_state = crate::state::AppState::new(db, images, "0.1.0").expect("app state");
+        let state = ServerState {
+            app: Arc::new(app_state),
+            dist_dir: dist,
+        };
+        let router = router(
+            state,
+            FrontProxyConfig::from_secret(Some(TEST_PROOF.to_string())),
+        );
+        TestServer { router, root }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn authed(builder: axum::http::request::Builder) -> HttpRequest<TestBody> {
+        let builder = builder
+            .header(front_proxy::PROOF_HEADER, TEST_PROOF)
+            .header(front_proxy::REMOTE_USER_HEADER, "alice");
+        builder.body(TestBody::empty()).expect("request")
+    }
+
+    fn invoke_request(payload: &str) -> HttpRequest<TestBody> {
+        HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(front_proxy::PROOF_HEADER, TEST_PROOF)
+            .header(front_proxy::REMOTE_USER_HEADER, "alice")
+            .body(TestBody::from(payload.to_string()))
+            .expect("request")
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8_lossy(bytes.as_ref()).to_string()
+    }
+
+    #[tokio::test]
+    async fn invoke_without_proof_is_rejected() {
+        let server = build_test_server("no-proof");
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(r#"{"command":"bootstrap","args":{}}"#))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_dispatch_returns_the_boot_payload() {
+        let server = build_test_server("bootstrap");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"bootstrap","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("\"schemaVersion\""),
+            "unexpected body: {text}"
+        );
+        assert!(text.contains("\"settings\""), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn settings_get_dispatch_returns_defaults() {
+        let server = build_test_server("settings");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"settings_get","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("\"region\":\"US\""),
+            "unexpected body: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn library_list_dispatch_returns_a_list() {
+        let server = build_test_server("library");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"library_list","args":{"input":null}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert_eq!(text.trim(), "[]");
+    }
+
+    #[tokio::test]
+    async fn unknown_command_returns_not_implemented() {
+        let server = build_test_server("unknown");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"catalog_home","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let text = body_text(response).await;
+        assert!(text.contains("NOT_IMPLEMENTED"), "unexpected body: {text}");
+        assert!(text.contains("diagnosticsId"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_serves_index_for_a_client_route() {
+        let server = build_test_server("spa");
+        let request = authed(HttpRequest::builder().uri("/watch/some-title"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert_eq!(text, "<html>shell</html>");
+    }
+
+    #[tokio::test]
+    async fn missing_asset_returns_not_found() {
+        let server = build_test_server("asset-404");
+        let request = authed(HttpRequest::builder().uri("/assets/missing.js"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn static_file_requires_proof_too() {
+        let server = build_test_server("static-proof");
+        let request = HttpRequest::builder()
+            .uri("/assets/app.js")
+            .body(TestBody::empty())
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}

@@ -1,0 +1,5 @@
+/src-tauri/target/
+/data/
+marquee-secret-store.json
+marquee-secret-store.json.tmp
+*.tmp
