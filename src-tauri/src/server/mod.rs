@@ -1,4 +1,5 @@
 pub mod config;
+pub mod console;
 pub mod dispatch;
 pub mod front_proxy;
 
@@ -53,7 +54,7 @@ fn error_response(error: AppError) -> Response {
 
 async fn invoke_handler(
     State(state): State<Arc<ServerState>>,
-    Extension(_subject): Extension<RemoteUser>,
+    Extension(subject): Extension<RemoteUser>,
     request: Request,
 ) -> Response {
     let bytes = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
@@ -75,7 +76,7 @@ async fn invoke_handler(
     if parsed.command.trim().is_empty() {
         return error_response(AppError::validation("A command name is required."));
     }
-    match dispatch::dispatch(&state.app, parsed).await {
+    match dispatch::dispatch(&state.app, &subject.0, parsed).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => error_response(error),
     }
@@ -292,12 +293,16 @@ mod tests {
     }
 
     fn invoke_request(payload: &str) -> HttpRequest<TestBody> {
+        invoke_request_as("alice", payload)
+    }
+
+    fn invoke_request_as(subject: &str, payload: &str) -> HttpRequest<TestBody> {
         HttpRequest::builder()
             .method(Method::POST)
             .uri("/api/invoke")
             .header(header::CONTENT_TYPE, "application/json")
             .header(front_proxy::PROOF_HEADER, TEST_PROOF)
-            .header(front_proxy::REMOTE_USER_HEADER, "alice")
+            .header(front_proxy::REMOTE_USER_HEADER, subject)
             .body(TestBody::from(payload.to_string()))
             .expect("request")
     }
@@ -391,6 +396,64 @@ mod tests {
         let text = body_text(response).await;
         assert!(text.contains("NOT_IMPLEMENTED"), "unexpected body: {text}");
         assert!(text.contains("diagnosticsId"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn role_commands_are_not_on_the_web_surface() {
+        let server = build_test_server("role-web");
+        for command in ["user_set_role", "console_set_role", "set_owner"] {
+            let payload = format!(r#"{{"command":"{command}","args":{{}}}}"#);
+            let response = server
+                .router
+                .clone()
+                .oneshot(invoke_request(&payload))
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_IMPLEMENTED,
+                "{command} must stay console only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_written_by_one_subject_are_not_visible_to_another() {
+        let server = build_test_server("settings-scope");
+        let update = r#"{"command":"settings_update","args":{"patch":{"region":"GB"}}}"#;
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("alice", update))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let read = r#"{"command":"settings_get","args":{}}"#;
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("bob", read))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("\"region\":\"US\""),
+            "unexpected body: {text}"
+        );
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("alice", read))
+            .await
+            .expect("response");
+        let text = body_text(response).await;
+        assert!(
+            text.contains("\"region\":\"GB\""),
+            "unexpected body: {text}"
+        );
     }
 
     #[tokio::test]

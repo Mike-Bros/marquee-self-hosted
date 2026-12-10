@@ -5,7 +5,7 @@ use marquee_self_hosted_lib::db::Db;
 use marquee_self_hosted_lib::image_cache::ImageCache;
 use marquee_self_hosted_lib::security::keyring;
 use marquee_self_hosted_lib::server::config::ServerConfig;
-use marquee_self_hosted_lib::server::{router, ServerState};
+use marquee_self_hosted_lib::server::{console, router, ServerState};
 use marquee_self_hosted_lib::state::AppState;
 use tracing_subscriber::EnvFilter;
 
@@ -21,6 +21,11 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = console::run_if_requested(&args) {
+        return code;
+    }
 
     let config = match ServerConfig::from_env() {
         Ok(config) => config,

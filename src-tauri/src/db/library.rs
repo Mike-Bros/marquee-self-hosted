@@ -45,7 +45,7 @@ pub fn library_upsert(
         "INSERT INTO library
            (title_id, status, rating, favorite, notes, added_at, updated_at, last_activity_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)
-         ON CONFLICT(title_id) DO UPDATE SET
+         ON CONFLICT(tenant_id, title_id) DO UPDATE SET
            status = excluded.status,
            rating = excluded.rating,
            favorite = excluded.favorite,
@@ -422,7 +422,7 @@ pub fn progress_set(
         "INSERT INTO playback_state
            (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6)
-         ON CONFLICT(title_id, episode_id) DO UPDATE SET
+         ON CONFLICT(tenant_id, title_id, episode_id) DO UPDATE SET
            position_sec = excluded.position_sec,
            duration_sec = excluded.duration_sec,
            completed = excluded.completed,

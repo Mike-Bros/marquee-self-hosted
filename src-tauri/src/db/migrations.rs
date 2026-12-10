@@ -50,6 +50,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "cached AniList entry map for anime episode numbering",
         sql: include_str!("../../migrations/0008_anime_entry_map.sql"),
     },
+    Migration {
+        version: 9,
+        note: "users, tenants and per-user scoping of user-owned tables",
+        sql: include_str!("../../migrations/0009_tenants.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -157,6 +162,9 @@ mod tests {
             "stremio_addons",
             "stremio_addon_logs",
             "anime_entry_map",
+            "users",
+            "tenants",
+            "tenant_members",
         ] {
             let exists: bool = conn
                 .query_row(

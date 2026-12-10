@@ -78,9 +78,11 @@ impl AppSettings {
 }
 
 pub fn load(conn: &Connection) -> AppResult<AppSettings> {
+    // Maintenance scope only (user 1). Web requests read settings through
+    // db::scoped with the resolved user id.
     let raw = conn
         .query_row(
-            "SELECT value_json FROM settings WHERE key = ?1",
+            "SELECT value_json FROM settings WHERE user_id = 1 AND key = ?1",
             [SETTINGS_KEY],
             |row| row.get::<_, String>(0),
         )
@@ -101,8 +103,8 @@ pub fn load(conn: &Connection) -> AppResult<AppSettings> {
 pub fn save(conn: &Connection, settings: &AppSettings) -> AppResult<()> {
     let value = serde_json::to_string(settings)?;
     conn.execute(
-        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        "INSERT INTO settings (user_id, key, value_json, updated_at) VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(user_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
         rusqlite::params![SETTINGS_KEY, value, now_secs()],
     )?;
     Ok(())

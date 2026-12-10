@@ -13,6 +13,7 @@ pub mod extensions;
 pub mod library;
 pub mod media;
 pub mod migrations;
+pub mod scoped;
 pub mod settings;
 pub mod stremio;
 

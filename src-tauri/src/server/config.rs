@@ -28,7 +28,7 @@ impl ServerConfig {
             .parse()
             .map_err(|_| format!("{BIND_ADDR_ENV} is not a valid socket address"))?;
 
-        let data_dir = PathBuf::from(env_or_default(DATA_DIR_ENV, "data"));
+        let data_dir = data_dir_from_env();
         let dist_dir = resolve_dist_dir()?;
         let app_secret_key_present = std::env::var(APP_SECRET_KEY_ENV)
             .map(|value| !value.trim().is_empty())
@@ -44,6 +44,11 @@ impl ServerConfig {
             app_secret_key_present,
         })
     }
+}
+
+/// The deployment data directory. The server and the local console share it.
+pub fn data_dir_from_env() -> PathBuf {
+    PathBuf::from(env_or_default(DATA_DIR_ENV, "data"))
 }
 
 fn env_or_default(name: &str, default: &str) -> String {

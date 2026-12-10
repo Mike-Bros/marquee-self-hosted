@@ -324,7 +324,7 @@ pub fn stremio_progress_set(
         "INSERT INTO playback_state
             (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
           VALUES (?1, ?2, ?3, ?4, ?5, 'player', ?6)
-          ON CONFLICT(title_id, episode_id) DO UPDATE SET
+          ON CONFLICT(tenant_id, title_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec,
             duration_sec = excluded.duration_sec,
             completed = excluded.completed,

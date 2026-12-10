@@ -1,0 +1,1262 @@
+// The one scoped data access module for the web surface.
+//
+// Every statement here that touches a user-owned row binds the resolved scope
+// in the same statement as the read or write. The scope comes only from the
+// verified Remote-User subject, resolved against the users and tenant_members
+// tables. It is never taken from a header, a query string or a request body.
+//
+// The copied desktop core modules (db::library, db::media, db::extensions,
+// db::stremio) are the named maintenance bypass. They are not reachable from
+// the web server and they operate in the reserved maintenance scope (user 1,
+// tenant 1), which no request subject can resolve to.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::types::Value;
+use rusqlite::{params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::db::catalog::{escape_like, load_summaries, resolve_title_id};
+use crate::db::media::MediaServerRecord;
+use crate::db::now_secs;
+use crate::db::settings::AppSettings;
+use crate::domain::{
+    completion_threshold, episode_boundary_id, is_complete, parse_episode_boundary_id, percent,
+    valid_library_status, ContinueEntryDto, ContinueListInput, HistoryClearResult, HistoryEntryDto,
+    HistoryListInput, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, NextUpDto,
+    ProgressSetInput, ProgressSummary, TitleSummary,
+};
+use crate::error::{AppError, AppResult};
+
+pub const MAINTENANCE_USER_ID: i64 = 1;
+pub const MAINTENANCE_TENANT_ID: i64 = 1;
+pub const MAINTENANCE_SUBJECT: &str = "maintenance:local";
+pub const SETTINGS_KEY: &str = "app";
+const MAX_SUBJECT_LEN: usize = 256;
+
+/// The resolved identity for one request: the user row and the tenant row.
+///
+/// The scope is created only by [`resolve_or_claim`] from a verified subject.
+/// Handlers receive it, never raw headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    pub user_id: i64,
+    pub tenant_id: i64,
+}
+
+impl Scope {
+    /// The reserved scope for maintenance code and pre-identity rows.
+    ///
+    /// It is not a tenant for any person: the maintenance user has no tenant
+    /// membership, so [`resolve_or_claim`] can never return this scope.
+    pub fn maintenance() -> Self {
+        Self {
+            user_id: MAINTENANCE_USER_ID,
+            tenant_id: MAINTENANCE_TENANT_ID,
+        }
+    }
+}
+
+fn validate_subject(subject: &str) -> AppResult<&str> {
+    let subject = subject.trim();
+    if subject.is_empty()
+        || subject.len() > MAX_SUBJECT_LEN
+        || subject.chars().any(|character| character.is_control())
+    {
+        return Err(AppError::unauthorized());
+    }
+    if subject == MAINTENANCE_SUBJECT {
+        return Err(AppError::unauthorized());
+    }
+    Ok(subject)
+}
+
+fn find_scope(conn: &Connection, subject: &str) -> AppResult<Option<Scope>> {
+    let mut statement = conn.prepare(
+        "SELECT u.id, tm.tenant_id
+         FROM users u
+         JOIN tenant_members tm ON tm.user_id = u.id
+         WHERE u.subject = ?1
+         ORDER BY tm.tenant_id ASC
+         LIMIT 2",
+    )?;
+    let rows = statement
+        .query_map([subject], |row| {
+            Ok(Scope {
+                user_id: row.get(0)?,
+                tenant_id: row.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(Some(rows[0])),
+        _ => Err(AppError::internal(
+            "A subject resolved to more than one tenant. One request must resolve to exactly one.",
+        )),
+    }
+}
+
+/// Resolve a verified subject to exactly one user row and tenant.
+pub fn resolve(conn: &Connection, subject: &str) -> AppResult<Option<Scope>> {
+    let subject = validate_subject(subject)?;
+    find_scope(conn, subject)
+}
+
+/// Resolve a verified subject, claiming the install as owner on the first
+/// subject when no owner exists, and joining as a member afterwards.
+///
+/// The claim runs in one immediate transaction, so two requests cannot both
+/// create an owner. A request without a subject is rejected before any write.
+pub fn resolve_or_claim(conn: &mut Connection, subject: &str) -> AppResult<Scope> {
+    let subject = validate_subject(subject)?.to_string();
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(scope) = find_scope(&transaction, &subject)? {
+        transaction.commit()?;
+        return Ok(scope);
+    }
+    let owner_exists: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE role = 'owner')",
+        [],
+        |row| row.get(0),
+    )?;
+    let scope = if owner_exists {
+        join_member(&transaction, &subject)?
+    } else {
+        claim_owner(&transaction, &subject)?
+    };
+    transaction.commit()?;
+    Ok(scope)
+}
+
+fn claim_owner(conn: &Connection, subject: &str) -> AppResult<Scope> {
+    let now = now_secs();
+    conn.execute(
+        "INSERT INTO users (subject, role, created_at, updated_at)
+         VALUES (?1, 'owner', ?2, ?2)",
+        rusqlite::params![subject, now],
+    )?;
+    let user_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO tenants (name, created_at, updated_at) VALUES ('Personal', ?1, ?1)",
+        [now],
+    )?;
+    let tenant_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO tenant_members (tenant_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![tenant_id, user_id, now],
+    )?;
+    adopt_maintenance_rows(conn, user_id, tenant_id)?;
+    Ok(Scope { user_id, tenant_id })
+}
+
+fn join_member(conn: &Connection, subject: &str) -> AppResult<Scope> {
+    let now = now_secs();
+    conn.execute(
+        "INSERT INTO users (subject, role, created_at, updated_at)
+         VALUES (?1, 'member', ?2, ?2)",
+        rusqlite::params![subject, now],
+    )?;
+    let user_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO tenants (name, created_at, updated_at) VALUES ('Personal', ?1, ?1)",
+        [now],
+    )?;
+    let tenant_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO tenant_members (tenant_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![tenant_id, user_id, now],
+    )?;
+    Ok(Scope { user_id, tenant_id })
+}
+
+/// Move pre-identity rows into the first owner's scope. The reserved
+/// maintenance rows stay in place for the maintenance code that keeps using
+/// them, but the copied data becomes visible to the person who claimed it.
+fn adopt_maintenance_rows(conn: &Connection, user_id: i64, tenant_id: i64) -> AppResult<()> {
+    conn.execute(
+        "UPDATE settings SET user_id = ?1 WHERE user_id = ?2",
+        rusqlite::params![user_id, MAINTENANCE_USER_ID],
+    )?;
+    for table in [
+        "library",
+        "playback_state",
+        "history",
+        "media_servers",
+        "media_playback",
+        "extensions",
+        "extension_storage",
+        "stremio_addons",
+    ] {
+        // Table names are the fixed list above, never caller input.
+        conn.execute(
+            &format!("UPDATE {table} SET tenant_id = ?1 WHERE tenant_id = ?2"),
+            rusqlite::params![tenant_id, MAINTENANCE_TENANT_ID],
+        )?;
+    }
+    Ok(())
+}
+
+/// Local console only: change an owner or a role. No web route reaches this.
+///
+/// At most one owner exists. Giving someone the owner role transfers it from
+/// the current owner. Removing the last owner is refused so the claim window
+/// cannot reopen.
+pub fn console_set_role(conn: &mut Connection, subject: &str, role: &str) -> AppResult<Scope> {
+    let subject = validate_subject(subject)?.to_string();
+    let role = match role {
+        "owner" | "member" => role.to_string(),
+        _ => return Err(AppError::validation("The role must be owner or member.")),
+    };
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let user_id: Option<i64> = transaction
+        .query_row(
+            "SELECT id FROM users WHERE subject = ?1",
+            [&subject],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(user_id) = user_id else {
+        return Err(AppError::not_found("No user has that subject."));
+    };
+    let scope = find_scope(&transaction, &subject)?
+        .ok_or_else(|| AppError::not_found("That user has no tenant."))?;
+    let is_owner: bool = transaction.query_row(
+        "SELECT role = 'owner' FROM users WHERE id = ?1",
+        [user_id],
+        |row| row.get(0),
+    )?;
+    let now = now_secs();
+    if role == "member" {
+        if is_owner {
+            return Err(AppError::validation(
+                "The install must keep an owner. Give another user the owner role first.",
+            ));
+        }
+    } else {
+        transaction.execute(
+            "UPDATE users SET role = 'member', updated_at = ?1
+             WHERE role = 'owner' AND id <> ?2",
+            rusqlite::params![now, user_id],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE users SET role = ?2, updated_at = ?1 WHERE id = ?3",
+        rusqlite::params![now, role, user_id],
+    )?;
+    transaction.commit()?;
+    Ok(scope)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped reads and writes. Every statement binds the scope itself.
+// ---------------------------------------------------------------------------
+
+pub fn settings_get(conn: &Connection, scope: Scope) -> AppResult<AppSettings> {
+    let raw = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE user_id = ?1 AND key = ?2",
+            rusqlite::params![scope.user_id, SETTINGS_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match raw {
+        Some(value) => match serde_json::from_str(&value) {
+            Ok(settings) => Ok(settings),
+            Err(error) => {
+                tracing::warn!(%error, "settings row is not valid JSON; using defaults");
+                Ok(AppSettings::default())
+            }
+        },
+        None => Ok(AppSettings::default()),
+    }
+}
+
+pub fn settings_save(conn: &Connection, scope: Scope, settings: &AppSettings) -> AppResult<()> {
+    let value = serde_json::to_string(settings)?;
+    conn.execute(
+        "INSERT INTO settings (user_id, key, value_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(user_id, key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at",
+        rusqlite::params![scope.user_id, SETTINGS_KEY, value, now_secs()],
+    )?;
+    Ok(())
+}
+
+fn load_library_entry(
+    conn: &Connection,
+    scope: Scope,
+    title_id: i64,
+) -> AppResult<Option<LibraryEntryDto>> {
+    conn.query_row(
+        "SELECT status, rating, favorite, notes, added_at, updated_at, last_activity_at
+         FROM library WHERE tenant_id = ?1 AND title_id = ?2",
+        rusqlite::params![scope.tenant_id, title_id],
+        |row| {
+            Ok(LibraryEntryDto {
+                title_id: format!("title:{title_id}"),
+                status: row.get(0)?,
+                rating: row.get(1)?,
+                favorite: row.get::<_, i64>(2)? == 1,
+                notes: row.get(3)?,
+                added_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                last_activity_at: row.get(6)?,
+                title: None,
+                progress: None,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn load_progress_map(
+    conn: &Connection,
+    scope: Scope,
+    ids: &[i64],
+) -> AppResult<HashMap<i64, ProgressSummary>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT title_id, episode_id, season_number, episode_number, position_sec,
+                duration_sec, updated_at
+         FROM (
+           SELECT ps.title_id, ps.episode_id, e.season_number, e.episode_number,
+                  ps.position_sec, ps.duration_sec, ps.updated_at,
+                  ROW_NUMBER() OVER (PARTITION BY ps.title_id ORDER BY ps.updated_at DESC) AS rn
+           FROM playback_state ps
+           LEFT JOIN episodes e ON e.id = ps.episode_id
+           WHERE ps.tenant_id = ? AND ps.title_id IN ({placeholders})
+         )
+         WHERE rn = 1"
+    );
+    let mut values: Vec<Value> = Vec::with_capacity(ids.len() + 1);
+    values.push(Value::Integer(scope.tenant_id));
+    values.extend(ids.iter().copied().map(Value::Integer));
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+        let episode_id: i64 = row.get(1)?;
+        Ok((
+            row.get::<_, i64>(0)?,
+            ProgressSummary {
+                episode_id: (episode_id > 0).then(|| episode_boundary_id(episode_id)),
+                season: row.get(2)?,
+                episode: row.get(3)?,
+                position_sec: row.get(4)?,
+                duration_sec: row.get(5)?,
+                percent: percent(row.get(4)?, row.get(5)?),
+                updated_at: row.get(6)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+pub fn library_list(
+    conn: &Connection,
+    scope: Scope,
+    settings: &AppSettings,
+    input: LibraryListInput,
+) -> AppResult<Vec<LibraryEntryDto>> {
+    let limit = input.limit.unwrap_or(100).clamp(1, 200) as i64;
+    let mut sql = String::from(
+        "SELECT l.title_id FROM library l JOIN titles t ON t.id = l.title_id
+         WHERE l.tenant_id = ?",
+    );
+    let mut values: Vec<Value> = vec![Value::Integer(scope.tenant_id)];
+
+    if let Some(status) = input.status.filter(|status| !status.trim().is_empty()) {
+        if !valid_library_status(&status) {
+            return Err(AppError::validation("Unknown library status."));
+        }
+        sql.push_str(" AND l.status = ?");
+        values.push(Value::Text(status));
+    }
+
+    if let Some(query) = input.query.filter(|query| !query.trim().is_empty()) {
+        let pattern = format!("%{}%", escape_like(&query.trim().to_lowercase()));
+        sql.push_str(" AND (t.sort_title LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')");
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern));
+    }
+
+    sql.push_str(" ORDER BY l.updated_at DESC, l.title_id ASC LIMIT ?");
+    values.push(Value::Integer(limit));
+
+    let mut statement = conn.prepare(&sql)?;
+    let ids = statement
+        .query_map(params_from_iter(values.iter()), |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+
+    let summaries = load_summaries(conn, &ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> = ids.iter().copied().zip(summaries).collect();
+    let progress = load_progress_map(conn, scope, &ids)?;
+
+    let mut entries = Vec::new();
+    for title_id in ids {
+        let Some(mut entry) = load_library_entry(conn, scope, title_id)? else {
+            continue;
+        };
+        let Some(summary) = summary_map.get(&title_id) else {
+            continue;
+        };
+        entry.title_id = summary.id.clone();
+        entry.title = Some(summary.clone());
+        entry.progress = progress.get(&title_id).cloned();
+        entries.push(entry);
+    }
+
+    Ok(entries)
+}
+
+fn extension_source_labels(conn: &Connection, scope: Scope) -> AppResult<HashMap<String, String>> {
+    let mut statement = conn.prepare("SELECT id, name FROM extensions WHERE tenant_id = ?1")?;
+    let rows = statement.query_map([scope.tenant_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut labels = HashMap::new();
+    for row in rows {
+        let (id, name) = row?;
+        labels.insert(id, name);
+    }
+    Ok(labels)
+}
+
+fn extension_source_label(
+    labels: &HashMap<String, String>,
+    source: Option<&str>,
+) -> Option<String> {
+    source.and_then(|source| labels.get(source).cloned())
+}
+
+pub fn continue_list(
+    conn: &Connection,
+    scope: Scope,
+    settings: &AppSettings,
+    input: ContinueListInput,
+) -> AppResult<Vec<ContinueEntryDto>> {
+    let include_completed = input.include_completed.unwrap_or(false);
+    let limit = input.limit.unwrap_or(20).clamp(1, 20) as usize;
+    let labels = extension_source_labels(conn, scope)?;
+
+    let mut statement = conn.prepare(
+        "SELECT ps.title_id, t.kind, l.status, ps.episode_id, ps.position_sec, ps.duration_sec,
+                ps.completed, ps.origin, ps.updated_at, e.season_number, e.episode_number,
+                (SELECT h.source_id FROM history h
+                  WHERE h.tenant_id = ?1
+                    AND h.title_id = ps.title_id AND h.episode_id = ps.episode_id
+                    AND h.deleted_at IS NULL
+                  ORDER BY h.watched_at DESC LIMIT 1) AS source_id
+         FROM (
+           SELECT title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY title_id ORDER BY updated_at DESC, episode_id DESC
+                  ) AS rn
+           FROM playback_state
+           WHERE tenant_id = ?1
+         ) ps
+         LEFT JOIN library l ON l.tenant_id = ?1 AND l.title_id = ps.title_id
+         JOIN titles t ON t.id = ps.title_id
+         LEFT JOIN episodes e ON e.id = ps.episode_id
+         WHERE ps.rn = 1
+         ORDER BY ps.updated_at DESC, ps.title_id ASC",
+    )?;
+
+    let rows = statement
+        .query_map([scope.tenant_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)? == 1,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let title_ids = rows.iter().map(|row| row.0).collect::<Vec<_>>();
+    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> =
+        title_ids.iter().copied().zip(summaries).collect();
+
+    let mut entries = Vec::new();
+    for (
+        title_id,
+        kind,
+        status,
+        episode_id,
+        position_sec,
+        duration_sec,
+        completed,
+        origin,
+        updated_at,
+        season,
+        number,
+        source_id,
+    ) in rows
+    {
+        if entries.len() >= limit {
+            break;
+        }
+        if !include_completed && status.as_deref() == Some("completed") {
+            continue;
+        }
+        let Some(title) = summary_map.get(&title_id).cloned() else {
+            continue;
+        };
+        let is_series = kind == "series" || kind == "anime";
+        let next_episode = if is_series {
+            next_episode_for(conn, title_id, episode_id, completed)?
+        } else {
+            None
+        };
+        if !include_completed && completed && next_episode.is_none() {
+            continue;
+        }
+        if position_sec <= 0 && next_episode.is_none() {
+            continue;
+        }
+
+        let total_episodes = title
+            .episode_count
+            .unwrap_or(0)
+            .max(count_episodes(conn, title_id)?);
+        let source_label = extension_source_label(&labels, source_id.as_deref());
+        entries.push(ContinueEntryDto {
+            title,
+            progress: Some(ProgressSummary {
+                episode_id: (episode_id > 0).then(|| episode_boundary_id(episode_id)),
+                season,
+                episode: number,
+                position_sec,
+                duration_sec,
+                percent: percent(position_sec, duration_sec),
+                updated_at,
+            }),
+            next_episode,
+            total_episodes,
+            last_source: origin,
+            source_label,
+            updated_at,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn count_episodes(conn: &Connection, title_id: i64) -> AppResult<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE title_id = ?1",
+        [title_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn next_episode_for(
+    conn: &Connection,
+    title_id: i64,
+    episode_id: i64,
+    completed: bool,
+) -> AppResult<Option<NextUpDto>> {
+    if episode_id <= 0 {
+        return first_episode(conn, title_id);
+    }
+    if !completed {
+        return episode_at(conn, title_id, episode_id);
+    }
+
+    let after: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT season_number, episode_number FROM episodes WHERE id = ?1",
+            [episode_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((season, number)) = after else {
+        return first_episode(conn, title_id);
+    };
+
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes
+         WHERE title_id = ?1 AND special = 0
+           AND (season_number > ?2 OR (season_number = ?2 AND episode_number > ?3))
+         ORDER BY season_number ASC, episode_number ASC LIMIT 1",
+        rusqlite::params![title_id, season, number],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn episode_at(conn: &Connection, title_id: i64, episode_id: i64) -> AppResult<Option<NextUpDto>> {
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes WHERE title_id = ?1 AND id = ?2",
+        rusqlite::params![title_id, episode_id],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn first_episode(conn: &Connection, title_id: i64) -> AppResult<Option<NextUpDto>> {
+    conn.query_row(
+        "SELECT id, season_number, episode_number, name, still_path, air_date
+         FROM episodes WHERE title_id = ?1 AND special = 0
+         ORDER BY season_number ASC, episode_number ASC LIMIT 1",
+        [title_id],
+        |row| Ok(next_up_from_row(row)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn next_up_from_row(row: &rusqlite::Row<'_>) -> NextUpDto {
+    let id: i64 = row.get(0).unwrap_or(0);
+    NextUpDto {
+        episode_id: episode_boundary_id(id),
+        season: row.get(1).unwrap_or(0),
+        episode: row.get(2).unwrap_or(0),
+        name: row
+            .get::<_, Option<String>>(3)
+            .unwrap_or_default()
+            .unwrap_or_default(),
+        still_path: row.get(4).unwrap_or_default(),
+        air_date: row.get(5).unwrap_or_default(),
+    }
+}
+
+pub fn history_list(
+    conn: &Connection,
+    scope: Scope,
+    settings: &AppSettings,
+    input: HistoryListInput,
+) -> AppResult<Vec<HistoryEntryDto>> {
+    let limit = input.limit.unwrap_or(50).clamp(1, 200) as i64;
+    let labels = extension_source_labels(conn, scope)?;
+    let mut sql = String::from(
+        "SELECT h.id, h.title_id, h.episode_id, h.watched_at, h.position_sec, h.duration_sec,
+                h.completed, h.origin, e.season_number, e.episode_number, e.name, h.source_id
+         FROM history h
+         LEFT JOIN episodes e ON e.id = h.episode_id
+         WHERE h.tenant_id = ?",
+    );
+    let mut values: Vec<Value> = vec![Value::Integer(scope.tenant_id)];
+    sql.push_str(" AND h.deleted_at IS NULL");
+    if let Some(before) = input.before {
+        sql.push_str(" AND h.watched_at < ?");
+        values.push(Value::Integer(before));
+    }
+    sql.push_str(" ORDER BY h.watched_at DESC LIMIT ?");
+    values.push(Value::Integer(limit));
+
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)? == 1,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let title_ids = rows.iter().map(|row| row.1).collect::<HashSet<_>>();
+    let title_ids = title_ids.into_iter().collect::<Vec<_>>();
+    let summaries = load_summaries(conn, &title_ids, &settings.region)?;
+    let summary_map: HashMap<i64, TitleSummary> =
+        title_ids.iter().copied().zip(summaries).collect();
+
+    let entries = rows
+        .into_iter()
+        .filter_map(
+            |(
+                id,
+                title_id,
+                episode_id,
+                watched_at,
+                position_sec,
+                duration_sec,
+                completed,
+                origin,
+                season,
+                number,
+                name,
+                source_id,
+            )| {
+                let title = summary_map.get(&title_id)?.clone();
+                let episode = match (season, number) {
+                    (Some(season), Some(number)) => Some(crate::domain::EpisodeRefDto {
+                        id: episode_boundary_id(episode_id),
+                        season,
+                        number,
+                        name: name.unwrap_or_default(),
+                    }),
+                    _ => None,
+                };
+                Some(HistoryEntryDto {
+                    id: id.to_string(),
+                    title_id: title.id.clone(),
+                    episode_id: (episode_id > 0).then(|| episode_boundary_id(episode_id)),
+                    title,
+                    episode,
+                    watched_at,
+                    position_sec,
+                    duration_sec,
+                    completed,
+                    origin,
+                    source_label: extension_source_label(&labels, source_id.as_deref()),
+                })
+            },
+        )
+        .collect();
+
+    Ok(entries)
+}
+
+pub fn history_clear(conn: &Connection, scope: Scope) -> AppResult<HistoryClearResult> {
+    conn.execute(
+        "UPDATE history SET deleted_at = ?2 WHERE tenant_id = ?1 AND deleted_at IS NULL",
+        rusqlite::params![scope.tenant_id, now_secs()],
+    )?;
+    Ok(HistoryClearResult {
+        cleared: conn.changes() as usize,
+    })
+}
+
+pub fn library_upsert(
+    conn: &Connection,
+    scope: Scope,
+    settings: &AppSettings,
+    input: LibraryUpsertInput,
+) -> AppResult<LibraryEntryDto> {
+    if !valid_library_status(&input.status) {
+        return Err(AppError::validation("Unknown library status."));
+    }
+    if let Some(rating) = input.rating {
+        if !(0.0..=10.0).contains(&rating) {
+            return Err(AppError::validation("A rating must be between 0 and 10."));
+        }
+    }
+    if input
+        .notes
+        .as_ref()
+        .is_some_and(|notes| notes.len() > 10_000)
+    {
+        return Err(AppError::validation(
+            "Notes are limited to 10,000 characters.",
+        ));
+    }
+
+    let title_id = resolve_title_id(conn, &input.title_id)?;
+    let now = now_secs();
+    conn.execute(
+        "INSERT INTO library
+           (tenant_id, title_id, status, rating, favorite, notes, added_at, updated_at,
+            last_activity_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7)
+         ON CONFLICT(tenant_id, title_id) DO UPDATE SET
+           status = excluded.status,
+           rating = excluded.rating,
+           favorite = excluded.favorite,
+           notes = excluded.notes,
+           updated_at = excluded.updated_at,
+           last_activity_at = excluded.last_activity_at",
+        rusqlite::params![
+            scope.tenant_id,
+            title_id,
+            input.status,
+            input.rating,
+            i64::from(input.favorite.unwrap_or(false)),
+            input.notes,
+            now
+        ],
+    )?;
+
+    let mut entry = load_library_entry(conn, scope, title_id)?
+        .ok_or_else(|| AppError::not_found("The library entry was not found."))?;
+    let summary = load_summaries(conn, &[title_id], &settings.region)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::not_found("The title was not found."))?;
+    entry.title_id = summary.id.clone();
+    entry.title = Some(summary);
+    entry.progress = load_progress_map(conn, scope, &[title_id])?.remove(&title_id);
+    Ok(entry)
+}
+
+/// Cross-tenant targets answer as not found, never as forbidden.
+pub fn library_remove(conn: &Connection, scope: Scope, boundary_id: &str) -> AppResult<()> {
+    let title_id = resolve_title_id(conn, boundary_id)?;
+    let removed = conn.execute(
+        "DELETE FROM library WHERE tenant_id = ?1 AND title_id = ?2",
+        rusqlite::params![scope.tenant_id, title_id],
+    )?;
+    if removed == 0 {
+        return Err(AppError::not_found("The library entry was not found."));
+    }
+    Ok(())
+}
+
+pub fn progress_set(
+    conn: &mut Connection,
+    scope: Scope,
+    input: ProgressSetInput,
+) -> AppResult<ProgressSummary> {
+    if input.position_sec < 0 || input.duration_sec < 0 {
+        return Err(AppError::validation("Progress values cannot be negative."));
+    }
+
+    let title_id = resolve_title_id(conn, &input.title_id)?;
+    let episode_id = match input.episode_id.as_deref() {
+        None | Some("") | Some("0") => 0,
+        Some(value) => parse_episode_boundary_id(value)
+            .ok_or_else(|| AppError::validation("That episode id is invalid."))?,
+    };
+
+    let kind: String =
+        conn.query_row("SELECT kind FROM titles WHERE id = ?1", [title_id], |row| {
+            row.get(0)
+        })?;
+
+    if episode_id > 0 {
+        let episode_title: Option<i64> = conn
+            .query_row(
+                "SELECT title_id FROM episodes WHERE id = ?1",
+                [episode_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if episode_title != Some(title_id) {
+            return Err(AppError::validation(
+                "That episode does not belong to this title.",
+            ));
+        }
+    }
+
+    let duration_sec = input.duration_sec;
+    let position_sec = if duration_sec > 0 {
+        input.position_sec.min(duration_sec)
+    } else {
+        input.position_sec
+    };
+    let threshold = completion_threshold(&kind, (episode_id > 0).then_some(episode_id));
+    let completed = input
+        .completed
+        .unwrap_or_else(|| is_complete(position_sec, duration_sec, threshold));
+
+    let previous_completed: Option<i64> = conn
+        .query_row(
+            "SELECT completed FROM playback_state
+             WHERE tenant_id = ?1 AND title_id = ?2 AND episode_id = ?3",
+            rusqlite::params![scope.tenant_id, title_id, episode_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let now = now_secs();
+    let transaction = conn.transaction()?;
+    transaction.execute(
+        "INSERT INTO playback_state
+           (tenant_id, title_id, episode_id, position_sec, duration_sec, completed, origin,
+            updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'manual', ?7)
+         ON CONFLICT(tenant_id, title_id, episode_id) DO UPDATE SET
+           position_sec = excluded.position_sec,
+           duration_sec = excluded.duration_sec,
+           completed = excluded.completed,
+           origin = excluded.origin,
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            scope.tenant_id,
+            title_id,
+            episode_id,
+            position_sec,
+            duration_sec,
+            i64::from(completed),
+            now
+        ],
+    )?;
+
+    if completed && previous_completed != Some(1) {
+        transaction.execute(
+            "INSERT INTO history
+               (tenant_id, title_id, episode_id, watched_at, position_sec, duration_sec,
+                completed, origin, source_id, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'manual', NULL, NULL)",
+            rusqlite::params![
+                scope.tenant_id,
+                title_id,
+                episode_id,
+                now,
+                position_sec,
+                duration_sec
+            ],
+        )?;
+    } else if !completed && previous_completed == Some(1) {
+        transaction.execute(
+            "UPDATE history SET deleted_at = ?4
+             WHERE tenant_id = ?1 AND id = (
+               SELECT id FROM history
+               WHERE tenant_id = ?1 AND title_id = ?2 AND episode_id = ?3
+                 AND deleted_at IS NULL
+               ORDER BY watched_at DESC LIMIT 1
+             )",
+            rusqlite::params![scope.tenant_id, title_id, episode_id, now],
+        )?;
+    }
+
+    transaction.execute(
+        "UPDATE library SET last_activity_at = ?3
+         WHERE tenant_id = ?1 AND title_id = ?2",
+        rusqlite::params![scope.tenant_id, title_id, now],
+    )?;
+    transaction.commit()?;
+
+    load_progress_summary(conn, scope, title_id, episode_id)
+}
+
+fn load_progress_summary(
+    conn: &Connection,
+    scope: Scope,
+    title_id: i64,
+    episode_id: i64,
+) -> AppResult<ProgressSummary> {
+    conn.query_row(
+        "SELECT ps.episode_id, e.season_number, e.episode_number, ps.position_sec,
+                ps.duration_sec, ps.updated_at
+         FROM playback_state ps LEFT JOIN episodes e ON e.id = ps.episode_id
+         WHERE ps.tenant_id = ?1 AND ps.title_id = ?2 AND ps.episode_id = ?3",
+        rusqlite::params![scope.tenant_id, title_id, episode_id],
+        |row| {
+            let stored_episode_id: i64 = row.get(0)?;
+            let position_sec: i64 = row.get(3)?;
+            let duration_sec: i64 = row.get(4)?;
+            Ok(ProgressSummary {
+                episode_id: (stored_episode_id > 0).then(|| episode_boundary_id(stored_episode_id)),
+                season: row.get(1)?,
+                episode: row.get(2)?,
+                position_sec,
+                duration_sec,
+                percent: percent(position_sec, duration_sec),
+                updated_at: row.get(5)?,
+            })
+        },
+    )
+    .map_err(Into::into)
+}
+
+pub fn list_media_servers(conn: &Connection, scope: Scope) -> AppResult<Vec<MediaServerRecord>> {
+    let mut statement = conn.prepare(
+        "SELECT id, kind, name, base_url, user_id, user_name, server_version,
+                movie_libraries, show_libraries, created_at, last_seen_at
+         FROM media_servers
+         WHERE tenant_id = ?1
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = statement.query_map([scope.tenant_id], |row| {
+        Ok(MediaServerRecord {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            name: row.get(2)?,
+            base_url: row.get(3)?,
+            user_id: row.get(4)?,
+            user_name: row.get(5)?,
+            server_version: row.get(6)?,
+            movie_libraries: row.get(7)?,
+            show_libraries: row.get(8)?,
+            created_at: row.get(9)?,
+            last_seen_at: row.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::catalog::upsert_detail;
+    use crate::db::Db;
+    use crate::tmdb::models::MovieDetailRaw;
+    use crate::tmdb::normalize::normalize_movie_detail;
+
+    fn claim(db: &Db, subject: &str) -> Scope {
+        db.with_conn(|conn| resolve_or_claim(conn, subject))
+            .expect("claim")
+    }
+
+    fn seed_title(db: &Db) -> String {
+        let raw: MovieDetailRaw =
+            serde_json::from_str(include_str!("../../tests/fixtures/movie_detail.json"))
+                .expect("fixture");
+        let detail = normalize_movie_detail(&raw, "US", now_secs());
+        db.with_conn(|conn| upsert_detail(conn, &detail))
+            .expect("upsert");
+        "tmdb:movie:550".to_string()
+    }
+
+    fn role_of(db: &Db, subject: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT role FROM users WHERE subject = ?1",
+                [subject],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("role")
+    }
+
+    #[test]
+    fn first_subject_claims_the_install_as_owner() {
+        let db = Db::open_in_memory().expect("db");
+        let scope = claim(&db, "alice");
+        db.with_conn(|conn| {
+            let memberships: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tenant_members WHERE user_id = ?1 AND tenant_id = ?2",
+                rusqlite::params![scope.user_id, scope.tenant_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(memberships, 1);
+            Ok(())
+        })
+        .expect("claim state");
+        assert_eq!(role_of(&db, "alice"), "owner");
+    }
+
+    #[test]
+    fn a_request_without_a_subject_never_claims() {
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            let error = resolve_or_claim(conn, "   ").expect_err("blank subject");
+            assert_eq!(error.code, crate::error::ErrorCode::Unauthorized);
+            let owners: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = 'owner'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(owners, 0);
+            Ok(())
+        })
+        .expect("no claim");
+    }
+
+    #[test]
+    fn second_subject_joins_as_a_member_with_its_own_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        assert_ne!(alice.tenant_id, bob.tenant_id);
+        assert_ne!(alice.user_id, bob.user_id);
+        assert_eq!(role_of(&db, "alice"), "owner");
+        assert_eq!(role_of(&db, "bob"), "member");
+        // Claiming again is stable.
+        assert_eq!(claim(&db, "bob"), bob);
+    }
+
+    #[test]
+    fn one_tenant_per_user_is_not_assumed_by_the_schema() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        db.with_conn(|conn| {
+            // A household tenant can hold a second user with data only.
+            conn.execute(
+                "INSERT INTO tenant_members (tenant_id, user_id, created_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![alice.tenant_id, bob.user_id],
+            )?;
+            let members: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tenant_members WHERE tenant_id = ?1",
+                [alice.tenant_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(members, 2);
+            Ok(())
+        })
+        .expect("household shape");
+    }
+
+    #[test]
+    fn settings_are_scoped_per_user() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        db.with_conn(|conn| {
+            let mut settings = settings_get(conn, alice)?;
+            settings.region = "GB".to_string();
+            settings_save(conn, alice, &settings)?;
+
+            assert_eq!(settings_get(conn, alice)?.region, "GB");
+            assert_eq!(settings_get(conn, bob)?.region, "US");
+            let rows: i64 =
+                conn.query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))?;
+            assert_eq!(rows, 1);
+            Ok(())
+        })
+        .expect("settings scope");
+    }
+
+    #[test]
+    fn library_rows_are_scoped_per_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let boundary = seed_title(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                alice,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: Some(9.0),
+                    favorite: Some(true),
+                    notes: Some("Alice note".to_string()),
+                },
+            )?;
+            assert_eq!(
+                library_list(conn, alice, &settings, LibraryListInput::default())?.len(),
+                1
+            );
+            assert!(library_list(conn, bob, &settings, LibraryListInput::default())?.is_empty());
+            Ok(())
+        })
+        .expect("library scope");
+    }
+
+    #[test]
+    fn cross_tenant_targets_answer_as_not_found() {
+        let db = Db::open_in_memory().expect("db");
+        let boundary = seed_title(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                alice,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            let error = library_remove(conn, bob, &boundary).expect_err("bob cannot remove");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            assert_eq!(
+                library_list(conn, alice, &settings, LibraryListInput::default())?.len(),
+                1,
+                "alice keeps her row"
+            );
+            Ok(())
+        })
+        .expect("cross tenant");
+    }
+
+    #[test]
+    fn progress_and_history_are_scoped() {
+        let db = Db::open_in_memory().expect("db");
+        let boundary = seed_title(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            progress_set(
+                conn,
+                alice,
+                ProgressSetInput {
+                    title_id: boundary.clone(),
+                    episode_id: None,
+                    position_sec: 100,
+                    duration_sec: 100,
+                    completed: Some(true),
+                },
+            )?;
+            assert_eq!(
+                history_list(conn, alice, &settings, HistoryListInput::default())?.len(),
+                1
+            );
+            assert!(history_list(conn, bob, &settings, HistoryListInput::default())?.is_empty());
+            assert_eq!(history_clear(conn, bob)?.cleared, 0);
+            assert_eq!(history_clear(conn, alice)?.cleared, 1);
+            Ok(())
+        })
+        .expect("progress scope");
+    }
+
+    #[test]
+    fn console_is_the_only_role_change_path() {
+        let db = Db::open_in_memory().expect("db");
+        let _alice = claim(&db, "alice");
+        let _bob = claim(&db, "bob");
+        db.with_conn(|conn| {
+            // The owner cannot be demoted while no other owner exists.
+            let error = console_set_role(conn, "alice", "member").expect_err("last owner");
+            assert_eq!(error.code, crate::error::ErrorCode::Validation);
+            // The console transfers ownership.
+            console_set_role(conn, "bob", "owner")?;
+            let owners: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = 'owner'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(owners, 1);
+            Ok(())
+        })
+        .expect("console role");
+        assert_eq!(role_of(&db, "bob"), "owner");
+        assert_eq!(role_of(&db, "alice"), "member");
+    }
+
+    #[test]
+    fn console_rejects_unknown_subjects_and_roles() {
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            let missing = console_set_role(conn, "nobody", "owner").expect_err("unknown");
+            assert_eq!(missing.code, crate::error::ErrorCode::NotFound);
+            let bad = console_set_role(conn, "nobody", "admin").expect_err("bad role");
+            assert_eq!(bad.code, crate::error::ErrorCode::Validation);
+            Ok(())
+        })
+        .expect("console validation");
+    }
+
+    #[test]
+    fn maintenance_scope_is_never_resolved_from_a_subject() {
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            let resolved = resolve(conn, MAINTENANCE_SUBJECT).expect_err("reserved");
+            assert_eq!(resolved.code, crate::error::ErrorCode::Unauthorized);
+            let error = resolve_or_claim(conn, MAINTENANCE_SUBJECT).expect_err("reserved");
+            assert_eq!(error.code, crate::error::ErrorCode::Unauthorized);
+            Ok(())
+        })
+        .expect("reserved subject");
+    }
+}

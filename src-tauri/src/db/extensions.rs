@@ -279,7 +279,7 @@ pub fn storage_set(
     conn.execute(
         "INSERT INTO extension_storage (extension_id, key, value, value_bytes, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(extension_id, key) DO UPDATE SET
+         ON CONFLICT(tenant_id, extension_id, key) DO UPDATE SET
            value = excluded.value,
            value_bytes = excluded.value_bytes,
            updated_at = excluded.updated_at",

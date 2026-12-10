@@ -183,7 +183,7 @@ pub fn save_playback(conn: &Connection, record: &MediaPlaybackRecord) -> AppResu
         "INSERT INTO media_playback
            (server_id, item_id, position_sec, duration_sec, played, play_session_id, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(server_id, item_id) DO UPDATE SET
+         ON CONFLICT(tenant_id, server_id, item_id) DO UPDATE SET
            position_sec = excluded.position_sec,
            duration_sec = excluded.duration_sec,
            played = excluded.played,

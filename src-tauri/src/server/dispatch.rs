@@ -2,14 +2,17 @@
 // bootstrap, settings and library read commands against the copied core. Every
 // other command name returns the structured NOT_IMPLEMENTED error so callers
 // can tell an unimplemented route from a failure.
+//
+// Identity comes only from the Remote-User subject that the front proxy
+// middleware verified. It is resolved to one user and tenant before any
+// command runs, and all user-owned data access goes through db::scoped.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::catalog;
-use crate::db::library;
-use crate::db::media;
-use crate::db::settings::{self, AppSettings, SettingsPatch};
+use crate::db::scoped::{self, Scope};
+use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
     summary_from_row, Bootstrap, ContinueListInput, HistoryListInput, LibraryListInput,
     MediaServerSummary, SourceState,
@@ -36,16 +39,21 @@ pub struct AppInfo {
     pub tmdb_key_present: bool,
 }
 
-pub async fn dispatch(state: &AppState, request: InvokeRequest) -> AppResult<Value> {
+pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -> AppResult<Value> {
     let args = normalize_args(request.args);
+    let subject = subject.to_string();
+    let scope: Scope = state
+        .db
+        .run(move |conn| scoped::resolve_or_claim(conn, &subject))
+        .await?;
     match request.command.as_str() {
         "app_info" => to_value(app_info(state)),
-        "bootstrap" => to_value(bootstrap(state).await?),
-        "settings_get" => to_value(settings_get(state).await?),
-        "settings_update" => to_value(settings_update(state, &args).await?),
-        "library_list" => to_value(library_list(state, &args).await?),
-        "continue_list" => to_value(continue_list(state, &args).await?),
-        "history_list" => to_value(history_list(state, &args).await?),
+        "bootstrap" => to_value(bootstrap(state, scope).await?),
+        "settings_get" => to_value(settings_get(state, scope).await?),
+        "settings_update" => to_value(settings_update(state, scope, &args).await?),
+        "library_list" => to_value(library_list(state, scope, &args).await?),
+        "continue_list" => to_value(continue_list(state, scope, &args).await?),
+        "history_list" => to_value(history_list(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -84,21 +92,27 @@ fn app_info(state: &AppState) -> AppInfo {
     }
 }
 
-async fn list_summaries(state: &AppState) -> AppResult<Vec<MediaServerSummary>> {
-    let rows = state.db.run(|conn| media::list_servers(conn)).await?;
+async fn list_summaries(state: &AppState, scope: Scope) -> AppResult<Vec<MediaServerSummary>> {
+    let rows = state
+        .db
+        .run(move |conn| scoped::list_media_servers(conn, scope))
+        .await?;
     tokio::task::spawn_blocking(move || rows.into_iter().map(summary_from_row).collect())
         .await
         .map_err(|_| AppError::internal("The media server list worker stopped unexpectedly."))
 }
 
-async fn bootstrap(state: &AppState) -> AppResult<Bootstrap> {
-    let settings = state.db.run(|conn| settings::load(conn)).await?;
+async fn bootstrap(state: &AppState, scope: Scope) -> AppResult<Bootstrap> {
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
     let subscribed = settings.subscribed_providers.clone();
     let providers = state
         .db
         .run(move |conn| catalog::providers_list(conn, &subscribed))
         .await?;
-    let media_servers = list_summaries(state).await?;
+    let media_servers = list_summaries(state, scope).await?;
 
     Ok(Bootstrap {
         app_version: state.version.to_string(),
@@ -121,11 +135,14 @@ async fn bootstrap(state: &AppState) -> AppResult<Bootstrap> {
     })
 }
 
-async fn settings_get(state: &AppState) -> AppResult<AppSettings> {
-    state.db.run(|conn| settings::load(conn)).await
+async fn settings_get(state: &AppState, scope: Scope) -> AppResult<AppSettings> {
+    state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await
 }
 
-async fn settings_update(state: &AppState, args: &Value) -> AppResult<AppSettings> {
+async fn settings_update(state: &AppState, scope: Scope, args: &Value) -> AppResult<AppSettings> {
     let patch: SettingsPatch = match args.get("patch") {
         Some(Value::Null) | None => {
             return Err(AppError::validation("A settings patch is required."));
@@ -136,9 +153,9 @@ async fn settings_update(state: &AppState, args: &Value) -> AppResult<AppSetting
     state
         .db
         .run(move |conn| {
-            let mut current = settings::load(conn)?;
+            let mut current = scoped::settings_get(conn, scope)?;
             current.apply(patch)?;
-            settings::save(conn, &current)?;
+            scoped::settings_save(conn, scope, &current)?;
             Ok(current)
         })
         .await
@@ -146,36 +163,48 @@ async fn settings_update(state: &AppState, args: &Value) -> AppResult<AppSetting
 
 async fn library_list(
     state: &AppState,
+    scope: Scope,
     args: &Value,
 ) -> AppResult<Vec<crate::domain::LibraryEntryDto>> {
-    let settings = state.db.run(|conn| settings::load(conn)).await?;
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
     let input: Option<LibraryListInput> = optional_input(args, "input")?;
     state
         .db
-        .run(move |conn| library::library_list(conn, &settings, input.unwrap_or_default()))
+        .run(move |conn| scoped::library_list(conn, scope, &settings, input.unwrap_or_default()))
         .await
 }
 
 async fn continue_list(
     state: &AppState,
+    scope: Scope,
     args: &Value,
 ) -> AppResult<Vec<crate::domain::ContinueEntryDto>> {
-    let settings = state.db.run(|conn| settings::load(conn)).await?;
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
     let input: Option<ContinueListInput> = optional_input(args, "input")?;
     state
         .db
-        .run(move |conn| library::continue_list(conn, &settings, input.unwrap_or_default()))
+        .run(move |conn| scoped::continue_list(conn, scope, &settings, input.unwrap_or_default()))
         .await
 }
 
 async fn history_list(
     state: &AppState,
+    scope: Scope,
     args: &Value,
 ) -> AppResult<Vec<crate::domain::HistoryEntryDto>> {
-    let settings = state.db.run(|conn| settings::load(conn)).await?;
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
     let input: Option<HistoryListInput> = optional_input(args, "input")?;
     state
         .db
-        .run(move |conn| library::history_list(conn, &settings, input.unwrap_or_default()))
+        .run(move |conn| scoped::history_list(conn, scope, &settings, input.unwrap_or_default()))
         .await
 }
