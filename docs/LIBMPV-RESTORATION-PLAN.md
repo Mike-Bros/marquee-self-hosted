@@ -2,11 +2,11 @@
 
 Marquee Self-Hosted is a separate self-hosted multi-user product for a homelab. It is not a refactor of the Marquee desktop app. This document records slice 21: a plan, in plain words, for carrying libmpv into the self-hosted product. It writes no product code and changes no container.
 
-## Owner decision
+## Scope status
 
-On 2026-12-10 the owner decided that libmpv can work on the server and that nothing needs to be dropped. An earlier decision that treated native playback as desktop only was an assumption without an owner order; it is withdrawn.
+No scope change has been approved for this plan. It is a read-only design document: it writes no product code and changes no container. Any HTML-only or browser-only direction is a suggestion, not an owner order, and no earlier message is treated as owner approval of a scope change. Native playback is not decided to be desktop-only; it stays an option under evaluation.
 
-No capability is dropped by this plan. Browser playback stays, native playback is restored on the server side, and server transcode stays as the fallback.
+Nothing in this plan removes a capability. Browser playback, native playback and server transcode are all kept as possibilities until the owner decides.
 
 ## Desktop record, linked not copied
 
@@ -58,7 +58,9 @@ Formats covered: the same decode coverage as Option 1. Alone it adds no way for 
 
 Limits: image size, codec and license review, shared library pinning, and the 0.210.0 lesson that the runtime must actually ship with the binary.
 
-## Recommendation
+## Non-binding recommendation
+
+This is a recommendation only, clearly non-binding. It is not an owner decision and it approves no scope change.
 
 Recommend Option 1, server-side native decode, with libmpv provided by Option 3's image packaging, and server transcode kept as fallback.
 
