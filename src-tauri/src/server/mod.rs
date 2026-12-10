@@ -261,6 +261,13 @@ mod tests {
     }
 
     fn build_test_server(name: &str) -> TestServer {
+        build_test_server_with_key(name, None)
+    }
+
+    /// A server whose TMDB service holds an in-memory stand-in credential.
+    /// Tests use it only for paths that validate before any network call, so
+    /// the value is never sent anywhere.
+    fn build_test_server_with_key(name: &str, tmdb_key: Option<&str>) -> TestServer {
         let root = std::env::temp_dir().join(format!(
             "marquee-self-hosted-test-{name}-{}",
             std::process::id()
@@ -275,6 +282,11 @@ mod tests {
         let images =
             crate::image_cache::ImageCache::new(root.join("images"), "0.1.0").expect("images");
         let app_state = crate::state::AppState::new(db, images, "0.1.0").expect("app state");
+        if let Some(key) = tmdb_key {
+            app_state.tmdb.set_credential(
+                crate::security::keyring::Credential::from_key(key).expect("test credential"),
+            );
+        }
         let state = ServerState {
             app: Arc::new(app_state),
             dist_dir: dist,
@@ -391,13 +403,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_command_returns_not_implemented() {
+    async fn unimplemented_command_returns_not_implemented() {
         let server = build_test_server("unknown");
         let response = server
             .router
             .clone()
             .oneshot(invoke_request(
-                r#"{"command":"catalog_browse","args":{"input":{"kind":"trending"}}}"#,
+                r#"{"command":"player_source","args":{"titleId":"tmdb:movie:550"}}"#,
             ))
             .await
             .expect("response");
@@ -515,6 +527,9 @@ mod tests {
         let commands = [
             r#"{"command":"catalog_home","args":{}}"#,
             r#"{"command":"catalog_search","args":{"input":{"query":"fight"}}}"#,
+            r#"{"command":"catalog_browse","args":{"input":{"kind":"movie"}}}"#,
+            r#"{"command":"calendar","args":{"input":{}}}"#,
+            r#"{"command":"providers_list","args":{}}"#,
             r#"{"command":"title_detail","args":{"input":{"id":"tmdb:movie:550"}}}"#,
             r#"{"command":"season_detail","args":{"input":{"titleId":"tmdb:tv:1","season":1}}}"#,
         ];
@@ -659,5 +674,167 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let text = body_text(response).await;
         assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_browse_requires_an_input() {
+        let server = build_test_server("browse-input");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"catalog_browse","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_browse_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("browse-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_browse","args":{"input":{"kind":"movie"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_browse_rejects_an_unknown_kind_before_any_tmdb_call() {
+        let server = build_test_server_with_key("browse-kind", Some("not-a-real-tmdb-key"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_browse","args":{"input":{"kind":"book"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn catalog_browse_rejects_an_unknown_service_before_any_tmdb_call() {
+        let server = build_test_server_with_key("browse-service", Some("not-a-real-tmdb-key"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"catalog_browse","args":{"input":{"kind":"movie","service":"unknown-service"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn providers_list_returns_the_registry_with_the_callers_subscriptions() {
+        let server = build_test_server("providers");
+        let update =
+            r#"{"command":"settings_update","args":{"patch":{"subscribedProviders":["netflix"]}}}"#;
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("alice", update))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let read = r#"{"command":"providers_list","args":{}}"#;
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("alice", read))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let providers: Vec<serde_json::Value> =
+            serde_json::from_str(&body_text(response).await).expect("providers json");
+        let netflix = providers
+            .iter()
+            .find(|provider| provider["slug"] == "netflix")
+            .expect("netflix in the registry");
+        assert_eq!(netflix["enabled"], serde_json::json!(true));
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request_as("bob", read))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let providers: Vec<serde_json::Value> =
+            serde_json::from_str(&body_text(response).await).expect("providers json");
+        let netflix = providers
+            .iter()
+            .find(|provider| provider["slug"] == "netflix")
+            .expect("netflix in the registry");
+        assert_eq!(
+            netflix["enabled"],
+            serde_json::json!(false),
+            "another user's subscription must not leak"
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_requires_an_input() {
+        let server = build_test_server("calendar-input");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(r#"{"command":"calendar","args":{}}"#))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(text.contains("VALIDATION"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn calendar_without_a_tmdb_key_answers_no_tmdb_key() {
+        let server = build_test_server("calendar-key");
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"calendar","args":{"input":{}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(response).await;
+        assert!(text.contains("NO_TMDB_KEY"), "unexpected body: {text}");
+    }
+
+    #[tokio::test]
+    async fn calendar_with_no_library_series_returns_an_empty_window() {
+        let server = build_test_server_with_key("calendar-empty", Some("not-a-real-tmdb-key"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(invoke_request(
+                r#"{"command":"calendar","args":{"input":{"from":"2026-11-21","to":"2026-11-27"}}}"#,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("calendar json");
+        assert_eq!(payload["entries"], serde_json::json!([]));
+        assert_eq!(payload["fromDate"], serde_json::json!("2026-11-21"));
+        assert_eq!(payload["toDate"], serde_json::json!("2026-11-27"));
+        assert_eq!(payload["source"], serde_json::json!("TMDB"));
+        assert_eq!(payload["demo"], serde_json::json!(false));
     }
 }

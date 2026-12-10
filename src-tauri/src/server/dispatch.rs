@@ -15,9 +15,10 @@ use crate::db::now_secs;
 use crate::db::scoped::{self, Scope};
 use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
-    summary_from_row, Bootstrap, ContinueListInput, HistoryListInput, HomePayload,
-    LibraryListInput, MediaServerSummary, SearchInput, SearchPage, SeasonDetailDto,
-    SeasonDetailInput, Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary,
+    summary_from_row, Bootstrap, BrowseInput, BrowsePage, CalendarInput, CalendarPayload,
+    ContinueListInput, HistoryListInput, HomePayload, LibraryListInput, MediaServerSummary,
+    ProviderDto, SearchInput, SearchPage, SeasonDetailDto, SeasonDetailInput, Section, SourceState,
+    TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -59,6 +60,9 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "history_list" => to_value(history_list(state, scope, &args).await?),
         "catalog_home" => to_value(catalog_home(state, scope).await?),
         "catalog_search" => to_value(catalog_search(state, scope, &args).await?),
+        "catalog_browse" => to_value(catalog_browse(state, scope, &args).await?),
+        "calendar" => to_value(calendar(state, scope, &args).await?),
+        "providers_list" => to_value(providers_list(state, scope).await?),
         "title_detail" => to_value(title_detail(state, scope, &args).await?),
         "season_detail" => to_value(season_detail(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
@@ -479,6 +483,183 @@ async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResu
         items: merged,
         local_only: false,
         stale: remote_stale,
+        demo: false,
+    })
+}
+
+async fn catalog_browse(state: &AppState, scope: Scope, args: &Value) -> AppResult<BrowsePage> {
+    let input: BrowseInput = required_input(args, "input")?;
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let mut request = crate::browse::validate_browse(&input, &settings.region, &settings.language)?;
+    let provider = state
+        .db
+        .run({
+            let service = input.service.clone();
+            move |conn| crate::browse::resolve_provider(conn, service.as_deref())
+        })
+        .await?;
+    request.provider_id = provider;
+
+    let fetched = state
+        .tmdb
+        .discover_filtered(
+            &request.media_type,
+            request.page,
+            &request.language,
+            &request.region,
+            request.provider_id,
+            request.genre.as_deref(),
+            request.year,
+            &request.sort_by,
+            request.origin_country.as_deref(),
+        )
+        .await?;
+
+    let stale = fetched.stale;
+    let total_pages = fetched.value.total_pages;
+    let total_results = fetched.value.total_results;
+    let mut items = fetched.value.items;
+    if request.db_kind == "anime" {
+        for item in &mut items {
+            item.db_kind = "anime".to_string();
+        }
+    }
+    items.truncate(request.per_page as usize);
+
+    let region = request.region.clone();
+    let summaries = state
+        .db
+        .run(move |conn| {
+            let mut ids = Vec::new();
+            for item in &items {
+                ids.push(catalog::upsert_title(conn, item)?);
+            }
+            scoped::title_summaries(conn, scope, &ids, &region)
+        })
+        .await?;
+
+    Ok(BrowsePage {
+        items: summaries,
+        page: request.page,
+        total_pages,
+        total_results,
+        has_next: request.page < total_pages,
+        per_page: request.per_page,
+        kind: request.kind,
+        region: request.region,
+        source: request.source,
+        stale,
+        demo: false,
+    })
+}
+
+async fn providers_list(state: &AppState, scope: Scope) -> AppResult<Vec<ProviderDto>> {
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let subscribed = settings.subscribed_providers;
+    state
+        .db
+        .run(move |conn| catalog::providers_list(conn, &subscribed))
+        .await
+}
+
+async fn calendar(state: &AppState, scope: Scope, args: &Value) -> AppResult<CalendarPayload> {
+    let input: CalendarInput = required_input(args, "input")?;
+    if !state.tmdb.has_key() {
+        return Err(AppError::no_tmdb_key());
+    }
+
+    let settings = state
+        .db
+        .run(move |conn| scoped::settings_get(conn, scope))
+        .await?;
+    let region = crate::db::settings::validate_region(
+        input
+            .region
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&settings.region),
+    )?;
+    let window = crate::calendar::build_window(&input)?;
+
+    let refs = state
+        .db
+        .run(move |conn| scoped::library_series_refs(conn, scope, 40))
+        .await?;
+
+    let mut fetched = Vec::new();
+    let mut stale = false;
+    let mut first_error: Option<AppError> = None;
+    for (title_id, tmdb_id) in refs {
+        match state.tmdb.air_dates(tmdb_id, &settings.language).await {
+            Ok(value) => {
+                stale |= value.stale;
+                fetched.push((title_id, value.value));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "calendar air date refresh failed for one title"
+                );
+                stale = true;
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if fetched.is_empty() {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        return Ok(CalendarPayload {
+            entries: Vec::new(),
+            window_start: window.start_utc,
+            window_end: window.end_utc,
+            from_date: window.from_date,
+            to_date: window.to_date,
+            region,
+            timezone_offset: window.timezone_offset_minutes,
+            source: "TMDB".to_string(),
+            stale: false,
+            demo: false,
+        });
+    }
+
+    let region_for_load = region.clone();
+    let ids = fetched
+        .iter()
+        .map(|(title_id, _)| *title_id)
+        .collect::<Vec<_>>();
+    let summaries = state
+        .db
+        .run(move |conn| scoped::title_summaries(conn, scope, &ids, &region_for_load))
+        .await?;
+
+    let titles = summaries
+        .into_iter()
+        .zip(fetched)
+        .map(|(title, (_, air))| (title, air));
+    let entries = crate::calendar::build_entries(titles.collect(), &window);
+
+    Ok(CalendarPayload {
+        entries,
+        window_start: window.start_utc,
+        window_end: window.end_utc,
+        from_date: window.from_date,
+        to_date: window.to_date,
+        region,
+        timezone_offset: window.timezone_offset_minutes,
+        source: "TMDB".to_string(),
+        stale,
         demo: false,
     })
 }

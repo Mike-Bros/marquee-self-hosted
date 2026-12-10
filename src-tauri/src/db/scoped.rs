@@ -1004,6 +1004,17 @@ pub fn title_summaries(
     load_summaries_with_user_state(conn, ids, region, &library, &progress)
 }
 
+/// The caller's library series that carry a TMDB tv id, newest activity first.
+/// The tenant binds in the same statement, so another user's library rows are
+/// never returned.
+pub fn library_series_refs(
+    conn: &Connection,
+    scope: Scope,
+    limit: usize,
+) -> AppResult<Vec<(i64, i64)>> {
+    crate::db::catalog::library_series_refs_for_tenant(conn, Some(scope.tenant_id), limit)
+}
+
 fn next_up(conn: &Connection, scope: Scope, title_id: i64) -> AppResult<Option<NextUpDto>> {
     let latest: Option<(i64, i64)> = conn
         .query_row(
@@ -1606,5 +1617,32 @@ mod tests {
             Ok(())
         })
         .expect("detail scope");
+    }
+
+    #[test]
+    fn calendar_series_refs_are_scoped_per_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let (title_id, boundary, _) = seed_series(&db);
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let settings = AppSettings::default();
+        db.with_conn(|conn| {
+            library_upsert(
+                conn,
+                alice,
+                &settings,
+                LibraryUpsertInput {
+                    title_id: boundary.clone(),
+                    status: "watching".to_string(),
+                    rating: None,
+                    favorite: None,
+                    notes: None,
+                },
+            )?;
+            assert_eq!(library_series_refs(conn, alice, 40)?, vec![(title_id, 900)]);
+            assert!(library_series_refs(conn, bob, 40)?.is_empty());
+            Ok(())
+        })
+        .expect("calendar scope");
     }
 }
