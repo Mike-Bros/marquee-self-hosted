@@ -84,7 +84,7 @@ Not verified in this session: a browser click-through against a running server b
 
 ## What remains NOT_IMPLEMENTED
 
-`player_source` (including the built-in public-domain playback entry), `media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
+`media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
 
 ## Boundaries kept
 

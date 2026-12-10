@@ -60,7 +60,7 @@ New and updated tests in `src-tauri/src/server/mod.rs`:
 - `calendar_requires_an_input`.
 - `calendar_without_a_tmdb_key_answers_no_tmdb_key`.
 - `calendar_with_no_library_series_returns_an_empty_window`: with an in-memory stand-in key and no library rows, the payload has an empty entry list, the requested dates, source `TMDB` and `demo: false`, with no network call.
-- `unimplemented_command_returns_not_implemented`: renamed from `unknown_command_returns_not_implemented` and now uses `player_source`, which remains unimplemented.
+- `unimplemented_command_returns_not_implemented`: renamed from `unknown_command_returns_not_implemented` and now uses `media_playback_plan`.
 
 New test in `src-tauri/src/db/scoped.rs`, using a seeded series:
 
@@ -88,7 +88,7 @@ Not verified in this session: the live TMDB-backed paths of browse and calendar.
 
 ## What remains NOT_IMPLEMENTED
 
-`library_upsert`, `library_remove`, `progress_set`, `history_clear`, `player_source` (including the built-in public-domain playback entry), `media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
+`library_upsert`, `library_remove`, `progress_set`, `history_clear`, `media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
 
 ## Boundaries kept
 

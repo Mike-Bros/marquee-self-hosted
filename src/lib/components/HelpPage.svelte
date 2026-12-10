@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isWebBackend } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import AttributionFooter from "./AttributionFooter.svelte";
@@ -25,14 +26,22 @@
     { keys: ["?"], action: "Open this Help page outside the player and a text field" },
   ];
 
+  const webMode = isWebBackend();
+
   const limits = [
     "Demo mode uses the demo catalogue. It does not contact TMDB, Jellyfin, Plex or any extension.",
     "The server uses live TMDB data when a key is stored. Without a key it keeps the local catalogue.",
-    "Jellyfin and Plex are real clients. Browse, direct play, Plex HLS transcode, subtitles and progress work against a connected server.",
+    webMode
+      ? "In web mode, Jellyfin and Plex playback does not work yet. The media server commands are not implemented on the web server, so browse, direct play, HLS transcode, subtitles and progress against a connected server are not available here."
+      : "Jellyfin and Plex are real clients. Browse, direct play, Plex HLS transcode, subtitles and progress work against a connected server.",
     "P-Stream and Aether packages are user installed. Nothing is bundled, and a disabled package is never queried.",
     "Paid services stay on the browser handoff. Marquee never plays them.",
-    "Jellyfin transcoding and image subtitle burn-in are not in this build. Advanced formats will use libmpv next.",
-    "Plex HLS returns one variant for the current transcode profile, so there is no bitrate picker.",
+    webMode
+      ? "In web mode, Jellyfin transcoding, HLS transcoding and image subtitle burn-in are not available, and the native libmpv player is not in this build. Advanced formats cannot play here yet."
+      : "Jellyfin transcoding and image subtitle burn-in are not in this build. Advanced formats will use libmpv next.",
+    webMode
+      ? "In web mode, no HLS transcode is produced by the server, so there is no Plex or Jellyfin HLS variant to pick."
+      : "Plex HLS returns one variant for the current transcode profile, so there is no bitrate picker.",
     "Dark theme only. Light and system arrive later.",
   ];
 </script>
@@ -112,8 +121,14 @@
       <div>
         <span class="legend-badge">LOCAL</span>
         <p>
-          A connected Jellyfin or Plex server. Connect one in Settings to browse
-          and play your library here.
+          {#if webMode}
+            A connected Jellyfin or Plex server in the desktop build. In web
+            mode, media server playback is not implemented yet, so connecting
+            one here cannot browse or play a library here.
+          {:else}
+            A connected Jellyfin or Plex server. Connect one in Settings to browse
+            and play your library here.
+          {/if}
         </p>
       </div>
     </div>
