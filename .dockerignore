@@ -1,0 +1,19 @@
+# Keep the build context small and free of local state and secrets.
+.git
+.opencode
+node_modules
+dist
+src-tauri/target
+data
+marquee-secret-store.json
+marquee-secret-store.json.tmp
+*.tmp
+*.log
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+.~lock*

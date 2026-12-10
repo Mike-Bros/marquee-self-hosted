@@ -1,0 +1,31 @@
+# Example compose file for Marquee Self-Hosted.
+# Copy to compose.yaml and provide values through the host environment or an
+# untracked env file. Never commit secret values.
+#
+# One front proxy does sign in. It joins the front-proxy network below and is
+# the only other member, so it is the only path to the app. The app port is
+# deliberately not published to the host.
+
+services:
+  app:
+    build: .
+    image: marquee-self-hosted:local
+    restart: unless-stopped
+    environment:
+      # Names only. APP_SECRET_KEY and FRONT_PROXY_SHARED_SECRET must be
+      # exported on the host (or in an untracked env file) before start.
+      - APP_SECRET_KEY
+      - FRONT_PROXY_SHARED_SECRET
+      - RUST_LOG
+    volumes:
+      - marquee-data:/data
+    networks:
+      - front-proxy
+    # No ports section on purpose: publishing 8787 would bypass the proxy.
+
+volumes:
+  marquee-data:
+
+networks:
+  front-proxy:
+    internal: true
