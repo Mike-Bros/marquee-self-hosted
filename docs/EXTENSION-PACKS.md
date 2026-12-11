@@ -117,3 +117,41 @@ Status as of 2026-12-10. This is the next slice of the same plan (`654d0ea3-8593
 - Residuals noted by the reviewer, not blockers: orphan storage or log rows whose extension no longer exists are dropped by the migration joins; a newly seeded builtin starts enabled even if the source copy was disabled; `db/library.rs:142` still has a pre-existing unscoped `SELECT id, name FROM extensions` for source labels that is unreachable from the web today and should be threaded with a tenant or removed before anything wires it up.
 
 Nothing needs to change on the desktop end.
+
+## Phase 2a: extension_plan and the same-origin extension stream
+
+Status as of 2026-12-10. This is the Phase 2a slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Decision 3 required an authenticated same-origin extension stream route now, with tenant and entry scoping and no loopback listener. Phase 1a is committed at e9b8492 and Phase 1b at 60b6085. A SubQ worker implemented Phase 2a in five Rust files and Muse Ember reviewed and accepted it for writeback and local commit with no fix required.
+
+### Code changes
+
+- `extension_plan` is the only new dispatch arm in `src-tauri/src/server/dispatch.rs` besides `extension_list`. It takes the resolved scope and the verified subject, accepts only an `input` key, deserializes `PstreamPlanInput` with `deny_unknown_fields` and a manifest-shaped extension id, calls `plan_scoped` in SameOrigin mode, then `state.native.prepare_plan`, the same step `player_source` uses.
+- The frontend already sends the matching eight fields: `extensionId`, `tmdbId`, `type`, `season`, `episode`, `streamIndex`, `embedIndex` and `startPositionSec`.
+- `GET` and `HEAD /extension-stream/{entry_id}` are inside the protected router behind the front proxy proof. The handler resolves the caller's tenant, and the proxy checks the entry's `ProxyOwner` tenant and extension id before forwarding.
+- `scoped_url_for` hands the browser only the same-origin route path, and `serve_same_origin` serves one owned entry. The forwarding core was extracted as `forward_entry`, shared with the loopback listener, and playlist children inherit the parent entry owner.
+- `proxy_url_for` still fails closed on the server and no loopback listener is bound. `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` were not touched.
+- All extension management, verify, progress, import, fork and CloudStream commands remain 501. `seed_verify_hint` is `cfg(test)` only.
+
+### Tests, gate and verification
+
+Eight new tests. The reviewer gate rerun on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 596 passed, 0 failed, 3 ignored, `git diff --check` clean.
+
+The reviewer verified plan boundary rejection, cross-tenant 404, that an Aether plan contains no upstream host, referer or playlist name in the browser JSON, stream route tenant scoping with stored headers sent upstream only, and that no middleware-free door exists.
+
+### Honest limits and residuals
+
+- No browser run and no real movie was played in this slice.
+- The native SameOrigin branch has no end-to-end dispatch test. It was verified by code inspection and the pre-existing `prepare_plan` tests.
+- Embeds packs, captions over HTTP and series episodes were not covered end to end.
+- HEAD on the stream route was not separately asserted.
+- The ownerless HTTP fetch was not asserted, although the code and a unit test refuse it.
+
+Two pre-existing desktop-parity exceptions are recorded as residuals, not regressions:
+
+- `sourcePage` still carries the embed or watch page URL when a pack returns embeds. That is deliberate desktop fallback behaviour, and it is not a stream URL or a header.
+- Headerless rows with `needs_proxy` false still go direct with the upstream URL in the plan. That is established desktop behaviour.
+
+If strict decision 3 were later read to include `sourcePage`, a sibling-only fix would empty it in `plan_in` under SameOrigin with an embeds pack test. The review did not make that a blocker.
+
+One small accepted change was not called out in the slice report: `peek_fetch` now reads the entry URL and stored headers directly instead of through the loopback, with redirect none and the 16-hex id check retained. One ordering nuance: on the loopback door, a token query with an unknown id now answers 404 instead of 400, which is not a weakening.
+
+Nothing needs to change on the desktop end.

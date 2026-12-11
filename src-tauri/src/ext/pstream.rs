@@ -3,8 +3,11 @@ use serde::Deserialize;
 use crate::error::{AppError, AppResult};
 use crate::ext::MAX_EPISODE_NUMBER;
 
+/// The WebView names ids and indices only. `deny_unknown_fields` is the
+/// boundary rule: a URL, header, token or path in the body is a validation
+/// error, not a field that is silently ignored.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PstreamPlanInput {
     pub extension_id: String,
     pub tmdb_id: i64,
@@ -57,7 +60,9 @@ pub struct PlanKeys {
 
 pub fn validate_plan_input(input: &PstreamPlanInput) -> AppResult<PlanKeys> {
     let extension_id = input.extension_id.trim().to_string();
-    if extension_id.is_empty() || extension_id.len() > 128 {
+    // Same shape a manifest id has: lowercase DNS-like text. A URL, a file
+    // path or a token can never stand in for an extension id.
+    if !valid_extension_id(&extension_id) {
         return Err(AppError::validation("That extension id is not valid."));
     }
     let (media_type, season, episode) = validate_title_parts(
@@ -173,6 +178,19 @@ pub fn tmdb_kind_for(media_type: &str) -> &'static str {
     } else {
         "movie"
     }
+}
+
+/// The manifest id rule, reused here: a plan may only name an installed
+/// package by its ordinary id. No scheme, slash, whitespace or control byte.
+fn valid_extension_id(id: &str) -> bool {
+    id.len() >= 3
+        && id.len() <= 128
+        && id.contains('.')
+        && !id.contains("..")
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
 #[cfg(test)]

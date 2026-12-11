@@ -23,6 +23,7 @@ use crate::domain::{
     TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
+use crate::ext::pstream::PstreamPlanInput;
 use crate::ext::service::ExtensionInfo;
 use crate::player::PlaybackPlan;
 use crate::state::AppState;
@@ -77,6 +78,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "player_source" => to_value(player_source(state, scope, &subject, &args).await?),
         "player_native_close" => to_value(player_native_close(state, &subject, &args).await?),
         "extension_list" => to_value(extension_list(state, scope).await?),
+        "extension_plan" => to_value(extension_plan(state, scope, &subject, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -914,4 +916,33 @@ async fn player_native_close(state: &AppState, subject: &str, args: &Value) -> A
 /// was resolved from the verified subject before the command match.
 async fn extension_list(state: &AppState, scope: Scope) -> AppResult<Vec<ExtensionInfo>> {
     state.extensions.list_scoped(scope).await
+}
+
+/// Build a playback plan from one installed extension. The body names ids and
+/// indices only; a URL, header, token or path is refused at the boundary. The
+/// extension row is resolved in the caller's tenant, and the plan then goes
+/// through the same native.prepare_plan step as player_source: a native-routed
+/// row becomes a same-origin HLS session and no upstream URL or header
+/// survives in the browser plan.
+async fn extension_plan(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<PlaybackPlan> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| AppError::validation("The extension plan arguments are invalid."))?;
+    if object.keys().any(|key| key != "input") {
+        return Err(AppError::validation(
+            "The extension plan takes only an input argument.",
+        ));
+    }
+    let input: PstreamPlanInput = required_input(args, "input")?;
+    let mut plan = state
+        .extensions
+        .plan_scoped(std::sync::Arc::clone(&state.pstream_proxy), scope, input)
+        .await?;
+    state.native.prepare_plan(subject, &mut plan)?;
+    Ok(plan)
 }

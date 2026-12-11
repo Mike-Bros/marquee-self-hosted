@@ -24,12 +24,14 @@ use crate::ext::manifest::{ExtensionOp, Manifest, StreamKind};
 use crate::ext::package::{parse_package, ExtPackage};
 use crate::ext::pstream::{tmdb_kind_for, validate_plan_input, validate_progress_input};
 use crate::ext::pstream::{PlanKeys, PstreamPlanInput, PstreamProgressInput};
-use crate::ext::pstream_proxy::{PeekTarget, ProbeKind, PstreamProxy, BROWSER_USER_AGENT};
+use crate::ext::pstream_proxy::{
+    PeekTarget, ProbeKind, ProxyOwner, PstreamProxy, BROWSER_USER_AGENT,
+};
 use crate::ext::result::{self, AvailabilityItem, CatalogItem, PstreamStream, StreamItem};
 use crate::ext::MAX_EPISODE_NUMBER;
 use crate::player::{
-    FormatConfidence, PlaybackDecoder, PlaybackKind, PlaybackPlan, PlaybackSubtitle,
-    PlaybackVariant,
+    FormatConfidence, PlaybackDecoder, PlaybackHeader, PlaybackKind, PlaybackPlan,
+    PlaybackSubtitle, PlaybackVariant,
 };
 use crate::security::keyring::{read_tmdb_key, Credential};
 use crate::tmdb::service::TmdbService;
@@ -111,6 +113,15 @@ struct ProbeTarget {
     headers: Vec<(String, String)>,
     needs_proxy: bool,
     probe_kind: ProbeKind,
+}
+
+/// Which door a plan's browser-facing entries use. The desktop core keeps the
+/// loopback listener; the self-hosted web surface uses the authenticated
+/// same-origin route and never starts that listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Loopback,
+    SameOrigin,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,6 +458,47 @@ impl ExtensionService {
         let mut service = Self::with_pending(db, PendingStore::new());
         service.tmdb_credential = Some(credential);
         service
+    }
+
+    /// Seed one cached verify answer for a plan test. A real verify run needs
+    /// the loopback proxy, so a test that only needs the plan's format
+    /// decision writes the cache directly instead of enabling
+    /// extension_verify on the web surface.
+    #[cfg(test)]
+    pub(crate) async fn seed_verify_hint(
+        &self,
+        extension_id: &str,
+        tmdb_id: i64,
+        media_type: &str,
+        index: usize,
+        format: crate::player::PlaybackFormatHint,
+    ) {
+        let declared = StreamKind::Mp4;
+        let kind = playback_kind_for(declared, &format);
+        let row = ExtVerifyRow {
+            index,
+            kind: "mp4".to_string(),
+            alive: true,
+            detail: None,
+            decoder: decoder_for(kind, &format),
+            format,
+        };
+        self.verify_cache.lock().await.insert(
+            (
+                extension_id.to_string(),
+                tmdb_id,
+                media_type.to_string(),
+                0,
+                0,
+            ),
+            CachedVerify {
+                result: ExtVerifyResult {
+                    results: vec![row],
+                    verified_at: 0,
+                },
+                fetched_at: Instant::now(),
+            },
+        );
     }
 
     pub async fn list(&self) -> AppResult<Vec<ExtensionInfo>> {
@@ -821,7 +873,7 @@ impl ExtensionService {
             .acquire()
             .await
             .map_err(|_| AppError::internal("The extension host is unavailable."))?;
-        let lock = self.extension_lock(&id).await;
+        let lock = self.extension_lock(Scope::maintenance(), &id).await;
         let _guard = lock.lock().await;
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || health_blocking(&db, &id))
@@ -833,6 +885,19 @@ impl ExtensionService {
 
     pub async fn run(
         &self,
+        extension_id: String,
+        op: String,
+        args: Option<Value>,
+    ) -> AppResult<ExtensionRunResult> {
+        self.run_scoped(Scope::maintenance(), extension_id, op, args)
+            .await
+    }
+
+    /// The tenant-bound run: package lookup, storage, logs and recorded
+    /// errors all bind the caller's tenant, never the maintenance scope.
+    async fn run_scoped(
+        &self,
+        scope: Scope,
         extension_id: String,
         op: String,
         args: Option<Value>,
@@ -858,10 +923,10 @@ impl ExtensionService {
             .acquire()
             .await
             .map_err(|_| AppError::internal("The extension host is unavailable."))?;
-        let lock = self.extension_lock(&id).await;
+        let lock = self.extension_lock(scope, &id).await;
         let _guard = lock.lock().await;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || run_blocking(&db, &id, op, args))
+        let result = tokio::task::spawn_blocking(move || run_blocking(&db, scope, &id, op, args))
             .await
             .map_err(|_| AppError::internal("The extension worker stopped unexpectedly."));
         drop(permit);
@@ -1086,6 +1151,33 @@ impl ExtensionService {
         proxy: Arc<PstreamProxy>,
         input: PstreamPlanInput,
     ) -> AppResult<PlaybackPlan> {
+        self.plan_in(proxy, Scope::maintenance(), input, StreamMode::Loopback)
+            .await
+    }
+
+    /// The web-surface plan. The extension row, storage and logs bind the
+    /// caller's tenant, and a browser-facing entry is served by the
+    /// authenticated same-origin route instead of the loopback listener.
+    /// The caller must still pass the result through
+    /// `NativePlayback::prepare_plan` before it reaches a browser: that step
+    /// turns a native row into a server session and consumes its headers.
+    pub async fn plan_scoped(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        scope: Scope,
+        input: PstreamPlanInput,
+    ) -> AppResult<PlaybackPlan> {
+        self.plan_in(proxy, scope, input, StreamMode::SameOrigin)
+            .await
+    }
+
+    async fn plan_in(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        scope: Scope,
+        input: PstreamPlanInput,
+        mode: StreamMode,
+    ) -> AppResult<PlaybackPlan> {
         let PlanKeys {
             extension_id,
             media_type,
@@ -1101,7 +1193,7 @@ impl ExtensionService {
             .run({
                 let extension_id = extension_id.clone();
                 move |conn| {
-                    let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
+                    let row = crate::db::scoped::extension_get(conn, scope, &extension_id)?
                         .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
                     if !row.enabled {
                         return Err(AppError::extension_disabled());
@@ -1181,7 +1273,8 @@ impl ExtensionService {
             args["imdbId"] = serde_json::json!(imdb);
         }
         let run = self
-            .run(
+            .run_scoped(
+                scope,
                 extension_id.clone(),
                 "pstream.resolve".to_string(),
                 Some(args.clone()),
@@ -1206,8 +1299,13 @@ impl ExtensionService {
                 let mut embed_args = args.clone();
                 embed_args["url"] = serde_json::json!(url);
                 Some(
-                    self.run(resolver_id, "pstream.embed".to_string(), Some(embed_args))
-                        .await?,
+                    self.run_scoped(
+                        scope,
+                        resolver_id,
+                        "pstream.embed".to_string(),
+                        Some(embed_args),
+                    )
+                    .await?,
                 )
             }
             None => None,
@@ -1266,13 +1364,25 @@ impl ExtensionService {
                 .map(|row| row.format.clone())
                 .filter(|hint| hint.confidence != FormatConfidence::Unknown)
         };
+        let owner = ProxyOwner {
+            tenant_id: scope.tenant_id,
+            extension_id: extension_id.clone(),
+        };
         let needs_proxy_before = picked.needs_proxy || !headers.is_empty();
         let mut entry_id = if needs_proxy_before {
-            Some(proxy.register_with_origins(
-                parsed.clone(),
-                headers.clone(),
-                media_origins.clone(),
-            )?)
+            Some(match mode {
+                StreamMode::Loopback => proxy.register_with_origins(
+                    parsed.clone(),
+                    headers.clone(),
+                    media_origins.clone(),
+                )?,
+                StreamMode::SameOrigin => proxy.register_owned(
+                    owner.clone(),
+                    parsed.clone(),
+                    headers.clone(),
+                    media_origins.clone(),
+                )?,
+            })
         } else {
             None
         };
@@ -1289,26 +1399,49 @@ impl ExtensionService {
         };
         let playback_kind = playback_kind_for(declared, &hint);
         let decoder = decoder_for(playback_kind, &hint);
-        if decoder == PlaybackDecoder::Native && entry_id.is_none() {
-            // mpv only receives loopback URLs, so a native row is always
-            // proxied. A pack's own user agent wins; a headerless row looks
-            // like the browser that would have fetched it.
-            let mut native_headers = headers.clone();
-            if !native_headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-            {
-                native_headers.push(("user-agent".to_string(), BROWSER_USER_AGENT.to_string()));
+        let mut plan_headers: Vec<PlaybackHeader> = Vec::new();
+        if decoder == PlaybackDecoder::Native {
+            match mode {
+                StreamMode::Loopback => {
+                    if entry_id.is_none() {
+                        // mpv only receives loopback URLs, so a native row is
+                        // always proxied. A pack's own user agent wins; a
+                        // headerless row looks like the browser that would
+                        // have fetched it.
+                        let mut native_headers = headers.clone();
+                        if !native_headers
+                            .iter()
+                            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        {
+                            native_headers
+                                .push(("user-agent".to_string(), BROWSER_USER_AGENT.to_string()));
+                        }
+                        entry_id = Some(proxy.register_with_origins(
+                            parsed.clone(),
+                            native_headers,
+                            media_origins.clone(),
+                        )?);
+                    }
+                }
+                StreamMode::SameOrigin => {
+                    // mpv fetches the upstream itself on the server. The
+                    // browser entry is not used, and the stored headers stay
+                    // in the plan only until prepare_plan rewrites it.
+                    entry_id = None;
+                    plan_headers = headers
+                        .iter()
+                        .map(|(name, value)| PlaybackHeader {
+                            name: name.clone(),
+                            value: value.clone(),
+                        })
+                        .collect();
+                }
             }
-            entry_id = Some(proxy.register_with_origins(
-                parsed.clone(),
-                native_headers,
-                media_origins.clone(),
-            )?);
         }
-        let stream_url = match &entry_id {
-            Some(id) => proxy.proxy_url_for(id).await?,
-            None => parsed.to_string(),
+        let stream_url = match (&entry_id, mode) {
+            (Some(id), StreamMode::Loopback) => proxy.proxy_url_for(id).await?,
+            (Some(id), StreamMode::SameOrigin) => proxy.scoped_url_for(&owner, id).await?,
+            (None, _) => parsed.to_string(),
         };
         let via_proxy = entry_id.is_some();
         let mut subtitles: Vec<PlaybackSubtitle> = Vec::new();
@@ -1319,13 +1452,34 @@ impl ExtensionService {
             let Ok(caption_url) = reqwest::Url::parse(&caption.url) else {
                 continue;
             };
-            let Ok(caption_id) =
-                proxy.register_with_origins(caption_url, headers.clone(), media_origins.clone())
-            else {
-                continue;
-            };
-            let Ok(caption_proxy) = proxy.proxy_url_for(&caption_id).await else {
-                continue;
+            let caption_proxy = match mode {
+                StreamMode::Loopback => {
+                    let Ok(caption_id) = proxy.register_with_origins(
+                        caption_url,
+                        headers.clone(),
+                        media_origins.clone(),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(url) = proxy.proxy_url_for(&caption_id).await else {
+                        continue;
+                    };
+                    url
+                }
+                StreamMode::SameOrigin => {
+                    let Ok(caption_id) = proxy.register_owned(
+                        owner.clone(),
+                        caption_url,
+                        headers.clone(),
+                        media_origins.clone(),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(url) = proxy.scoped_url_for(&owner, &caption_id).await else {
+                        continue;
+                    };
+                    url
+                }
             };
             let language = if caption.lang.trim().is_empty() {
                 "und".to_string()
@@ -1357,8 +1511,8 @@ impl ExtensionService {
                     let stored: Option<(i64, i64, i64)> = conn
                         .query_row(
                             "SELECT position_sec, duration_sec, completed FROM playback_state
-                          WHERE title_id = ?1 AND episode_id = ?2",
-                            rusqlite::params![internal_id, episode_id],
+                          WHERE tenant_id = ?1 AND title_id = ?2 AND episode_id = ?3",
+                            rusqlite::params![scope.tenant_id, internal_id, episode_id],
                             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .optional()?;
@@ -1434,7 +1588,7 @@ impl ExtensionService {
             duration_sec,
             poster: String::new(),
             subtitles,
-            headers: Vec::new(),
+            headers: plan_headers,
             license_label: format!("{extension_name} Pstream stream"),
             license_url: String::new(),
             source_page,
@@ -1623,10 +1777,11 @@ impl ExtensionService {
         });
     }
 
-    async fn extension_lock(&self, id: &str) -> Arc<Mutex<()>> {
+    async fn extension_lock(&self, scope: Scope, id: &str) -> Arc<Mutex<()>> {
+        let key = format!("{}:{id}", scope.tenant_id);
         let mut locks = self.locks.lock().await;
         locks
-            .entry(id.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
@@ -2236,9 +2391,9 @@ fn ensure_exists(conn: &rusqlite::Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn load_package(db: &Db, id: &str) -> AppResult<ExtPackage> {
+fn load_package(db: &Db, scope: Scope, id: &str) -> AppResult<ExtPackage> {
     let row = db
-        .with_conn(|conn| db::extensions::get(conn, MAINTENANCE_TENANT_ID, id))?
+        .with_conn(|conn| crate::db::scoped::extension_get(conn, scope, id))?
         .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
     if !row.enabled {
         return Err(AppError::extension_disabled());
@@ -2262,14 +2417,17 @@ fn load_package(db: &Db, id: &str) -> AppResult<ExtPackage> {
 }
 
 fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
-    let package = load_package(db, id)?;
+    let scope = Scope::maintenance();
+    let package = load_package(db, scope, id)?;
     let storage = Arc::new(DbStorage {
         db: db.clone(),
+        scope,
         extension_id: id.to_string(),
         limit_kb: package.manifest.permissions.storage_kb,
     });
     let logger = Arc::new(DbLogger {
         db: db.clone(),
+        scope,
         extension_id: id.to_string(),
     });
     let started = std::time::Instant::now();
@@ -2313,15 +2471,23 @@ fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
     Ok(health)
 }
 
-fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<ExtensionRunResult> {
-    let package = load_package(db, id)?;
+fn run_blocking(
+    db: &Db,
+    scope: Scope,
+    id: &str,
+    op: ExtensionOp,
+    args: Value,
+) -> AppResult<ExtensionRunResult> {
+    let package = load_package(db, scope, id)?;
     let storage = Arc::new(DbStorage {
         db: db.clone(),
+        scope,
         extension_id: id.to_string(),
         limit_kb: package.manifest.permissions.storage_kb,
     });
     let logger = Arc::new(DbLogger {
         db: db.clone(),
+        scope,
         extension_id: id.to_string(),
     });
     let output = match host::run(
@@ -2335,12 +2501,7 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         Ok(output) => output,
         Err(error) => {
             let _ = db.with_conn(|conn| {
-                db::extensions::set_last_error(
-                    conn,
-                    MAINTENANCE_TENANT_ID,
-                    id,
-                    Some(&error.message),
-                )
+                crate::db::scoped::extension_set_last_error(conn, scope, id, Some(&error.message))
             });
             return Err(error);
         }
@@ -2407,8 +2568,7 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         }
     }
 
-    let _ =
-        db.with_conn(|conn| db::extensions::set_last_error(conn, MAINTENANCE_TENANT_ID, id, None));
+    let _ = db.with_conn(|conn| crate::db::scoped::extension_set_last_error(conn, scope, id, None));
     Ok(run)
 }
 
@@ -2420,6 +2580,7 @@ fn log_warnings(logger: &Arc<DbLogger>, warnings: &[String]) {
 
 struct DbStorage {
     db: Db,
+    scope: Scope,
     extension_id: String,
     limit_kb: u32,
 }
@@ -2427,15 +2588,15 @@ struct DbStorage {
 impl ExtStorage for DbStorage {
     fn get(&self, key: &str) -> AppResult<Option<String>> {
         self.db.with_conn(|conn| {
-            db::extensions::storage_get(conn, MAINTENANCE_TENANT_ID, &self.extension_id, key)
+            crate::db::scoped::extension_storage_get(conn, self.scope, &self.extension_id, key)
         })
     }
 
     fn set(&self, key: &str, value: &str) -> AppResult<()> {
         self.db.with_conn(|conn| {
-            db::extensions::storage_set(
+            crate::db::scoped::extension_storage_set(
                 conn,
-                MAINTENANCE_TENANT_ID,
+                self.scope,
                 &self.extension_id,
                 key,
                 value,
@@ -2446,22 +2607,23 @@ impl ExtStorage for DbStorage {
 
     fn remove(&self, key: &str) -> AppResult<()> {
         self.db.with_conn(|conn| {
-            db::extensions::storage_remove(conn, MAINTENANCE_TENANT_ID, &self.extension_id, key)
+            crate::db::scoped::extension_storage_remove(conn, self.scope, &self.extension_id, key)
         })
     }
 }
 
 struct DbLogger {
     db: Db,
+    scope: Scope,
     extension_id: String,
 }
 
 impl ExtLogger for DbLogger {
     fn log(&self, level: &str, message: &str) {
         let _ = self.db.with_conn(|conn| {
-            db::extensions::insert_log(
+            crate::db::scoped::extension_insert_log(
                 conn,
-                MAINTENANCE_TENANT_ID,
+                self.scope,
                 &self.extension_id,
                 level,
                 message,

@@ -84,9 +84,9 @@ Not verified in this session: a browser click-through against a running server b
 
 ## What remains NOT_IMPLEMENTED
 
-`media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands other than `extension_list`, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
+`media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands other than `extension_list` and `extension_plan`, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
 
-`extension_list` is now implemented in Phase 1a (see `docs/EXTENSION-PACKS.md`); every other extension command, and the fork and CloudStream importers, still answers 501.
+`extension_list` and `extension_plan` are now implemented (Phase 1a and Phase 2a, see `docs/EXTENSION-PACKS.md`); every other extension, verify, progress, import, fork and CloudStream command still answers 501.
 
 ## Boundaries kept
 

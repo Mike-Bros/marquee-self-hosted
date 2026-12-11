@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Extension, Request, State};
+use axum::extract::{Extension, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 
+use crate::db::scoped;
 use crate::error::{AppError, ErrorCode};
 use crate::state::AppState;
 use dispatch::InvokeRequest;
@@ -43,6 +44,10 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
         .route(
             "/native/{session_id}/{name}",
             get(native_player::segment_handler),
+        )
+        .route(
+            "/extension-stream/{entry_id}",
+            any(extension_stream_handler),
         )
         .fallback(any(static_handler))
         .layer(axum::middleware::from_fn_with_state(
@@ -103,6 +108,35 @@ async fn invoke_handler(
         Ok(value) => Json(value).into_response(),
         Err(error) => error_response(error),
     }
+}
+
+/// The authenticated same-origin extension stream route.
+///
+/// The front proxy middleware has already verified the subject. The entry id
+/// is then checked against that subject's tenant inside the proxy: an entry
+/// registered by another tenant answers not found. The upstream URL and any
+/// stored header stay in Rust; the browser only sees this route's response.
+async fn extension_stream_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(subject): Extension<RemoteUser>,
+    AxumPath(entry_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let subject = subject.0;
+    let scope = match state
+        .app
+        .db
+        .run(move |conn| scoped::resolve_or_claim(conn, &subject))
+        .await
+    {
+        Ok(scope) => scope,
+        Err(error) => return error_response(error),
+    };
+    state
+        .app
+        .pstream_proxy
+        .serve_same_origin(scope.tenant_id, &entry_id, request)
+        .await
 }
 
 async fn healthz(Extension(_subject): Extension<RemoteUser>) -> Json<serde_json::Value> {
@@ -323,10 +357,15 @@ mod tests {
     }
 
     fn authed(builder: axum::http::request::Builder) -> HttpRequest<TestBody> {
-        let builder = builder
+        authed_as("alice", builder)
+    }
+
+    fn authed_as(subject: &str, builder: axum::http::request::Builder) -> HttpRequest<TestBody> {
+        builder
             .header(front_proxy::PROOF_HEADER, TEST_PROOF)
-            .header(front_proxy::REMOTE_USER_HEADER, "alice");
-        builder.body(TestBody::empty()).expect("request")
+            .header(front_proxy::REMOTE_USER_HEADER, subject)
+            .body(TestBody::empty())
+            .expect("request")
     }
 
     fn invoke_request(payload: &str) -> HttpRequest<TestBody> {
@@ -1534,5 +1573,365 @@ mod tests {
                 "the extension list matched token pattern {pattern}: {text}"
             );
         }
+    }
+
+    /// A test-only Aether-format pack. It is parsed by the real Aether
+    /// importer and runs in the real extension host; its single row carries a
+    /// stored referer, so a browser-facing plan must never expose it.
+    const AETHER_PLAN_TEST_PACK: &str = r#"{
+  "version": "1.0.0",
+  "sources": [{
+    "id": "app.marquee.aether-plan-test",
+    "name": "Aether Plan Test",
+    "version": "1.0.0",
+    "hosts": ["https://media.example.com"],
+    "kinds": ["hls"],
+    "code": "globalThis.marquee = { \"pstream.resolve\": function () { return { streams: [{ url: \"https://media.example.com/master.m3u8\", kind: \"hls\", headers: { referer: \"https://media.example.com/REFERER_SENTINEL\" } }], embeds: [] }; } };"
+  }]
+}"#;
+
+    fn seed_tmdb_movie(server: &TestServer, tmdb_id: i64) {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let now = crate::db::now_secs();
+                conn.execute(
+                    "INSERT INTO titles
+                       (kind, title, sort_title, year, fetched_at, updated_at)
+                     VALUES ('movie', 'Plan Movie', 'plan movie', 2024, ?1, ?1)",
+                    [now],
+                )?;
+                let title_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO external_ids
+                       (title_id, source, external_id, kind, is_primary, confidence,
+                        season_offset, episode_offset, updated_at)
+                     VALUES (?1, 'tmdb', ?2, 'movie', 1, 1.0, 0, 0, ?3)",
+                    rusqlite::params![title_id, tmdb_id.to_string(), now],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .expect("seed movie title");
+    }
+
+    /// Seed one extension into one tenant through the tenant-bound db layer,
+    /// using the real Aether pack parser and manifest mapping.
+    fn seed_aether_pack(server: &TestServer, tenant_id: i64, text: &str) -> String {
+        let (entries, dropped, warnings) =
+            crate::ext::aether::parse_pack(text).expect("test pack parses");
+        assert_eq!(dropped, 0);
+        assert!(warnings.is_empty());
+        let (manifest, code) =
+            crate::ext::aether::entry_to_manifest(&entries[0]).expect("manifest");
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(code.as_bytes()));
+        let id = manifest.id.clone();
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                crate::db::extensions::install_community(conn, tenant_id, &manifest, &code, &sha)
+            })
+            .expect("seed aether pack");
+        id
+    }
+
+    async fn seed_known_hint(server: &TestServer, extension_id: &str) {
+        server
+            .app
+            .extensions
+            .seed_verify_hint(
+                extension_id,
+                550,
+                "movie",
+                0,
+                crate::player::PlaybackFormatHint {
+                    container: Some("hls".to_string()),
+                    video_codec: Some("h264".to_string()),
+                    audio_codec: Some("aac".to_string()),
+                    confidence: crate::player::FormatConfidence::Known,
+                },
+            )
+            .await;
+    }
+
+    fn extension_plan_payload(extension_id: &str) -> String {
+        format!(
+            r#"{{"command":"extension_plan","args":{{"input":{{"extensionId":"{extension_id}","tmdbId":550,"type":"movie","streamIndex":0}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn extension_management_import_and_fork_commands_stay_not_implemented() {
+        let server = build_test_server("extension-501");
+        for command in [
+            "extension_inspect",
+            "extension_install",
+            "extension_remove",
+            "extension_toggle",
+            "extension_health",
+            "extension_logs",
+            "extension_verify",
+            "extension_progress_set",
+            "aether_pack_import",
+            "fork_registry_preview",
+            "fork_registry_import",
+            "cloudstream_preview",
+            "cloudstream_import",
+        ] {
+            let payload = format!(r#"{{"command":"{command}","args":{{}}}}"#);
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_IMPLEMENTED,
+                "{command} must stay 501 in this slice: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("NOT_IMPLEMENTED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_plan_refuses_a_missing_or_reserved_subject() {
+        let server = build_test_server("extension-plan-subject");
+        let payload = extension_plan_payload("app.marquee.aether-plan-test");
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(payload.clone()))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a plan without front proxy proof must be refused"
+        );
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_plan_rejects_a_url_header_token_or_path_from_the_webview() {
+        let server = build_test_server("extension-plan-forbidden");
+        let with_extra = |extra: &str| {
+            format!(
+                r#"{{"command":"extension_plan","args":{{"input":{{"extensionId":"app.marquee.aether-plan-test","tmdbId":550,"type":"movie","streamIndex":0{extra}}}}}}}"#
+            )
+        };
+        let payloads = [
+            with_extra(r#","url":"https://evil.example/film.mp4""#),
+            with_extra(r#","headers":{"referer":"https://evil.example/"}"#),
+            with_extra(r#","token":"secret-token""#),
+            with_extra(r#","path":"C:\\media\\film.mp4""#),
+            // A URL or path cannot stand in for the extension id either.
+            r#"{"command":"extension_plan","args":{"input":{"extensionId":"https://evil.example/film","tmdbId":550,"type":"movie","streamIndex":0}}}"#.to_string(),
+            r#"{"command":"extension_plan","args":{"input":{"extensionId":"../../extensions/evil","tmdbId":550,"type":"movie","streamIndex":0}}}"#.to_string(),
+            // Extra top-level arguments are refused too.
+            r#"{"command":"extension_plan","args":{"input":{"extensionId":"app.marquee.aether-plan-test","tmdbId":550,"type":"movie","streamIndex":0},"url":"https://evil.example/"}}"#.to_string(),
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be rejected: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_plan_answers_not_found_for_a_cross_tenant_extension_id() {
+        let server = build_test_server("extension-plan-scope");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        seed_tmdb_movie(&server, 550);
+        let id = seed_aether_pack(&server, alice, AETHER_PLAN_TEST_PACK);
+        seed_known_hint(&server, &id).await;
+        let payload = extension_plan_payload(&id);
+
+        let (status, value) = invoke_json(&server, "bob", &payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // The same row is usable by its own tenant, so not found is tenancy,
+        // not a broken seed.
+        let (status, plan) = invoke_json(&server, "alice", &payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {plan}");
+        assert!(plan["url"]
+            .as_str()
+            .expect("plan url")
+            .starts_with("/extension-stream/"));
+    }
+
+    #[tokio::test]
+    async fn extension_plan_from_an_aether_pack_keeps_upstream_url_and_headers_out_of_the_browser()
+    {
+        let server = build_test_server("extension-plan-aether");
+        let tenant = claim_tenant(&server, "alice");
+        seed_tmdb_movie(&server, 550);
+        let id = seed_aether_pack(&server, tenant, AETHER_PLAN_TEST_PACK);
+        seed_known_hint(&server, &id).await;
+
+        let (status, plan) = invoke_json(&server, "alice", &extension_plan_payload(&id)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {plan}");
+        let url = plan["url"].as_str().expect("plan url");
+        assert!(
+            url.starts_with("/extension-stream/"),
+            "a header-bearing row must use the same-origin route: {url}"
+        );
+        assert_eq!(plan["variants"][0]["url"], plan["url"]);
+        assert_eq!(plan["headers"], serde_json::json!([]));
+        assert_eq!(plan["subtitles"], serde_json::json!([]));
+
+        let text = serde_json::to_string(&plan).expect("plan json");
+        for forbidden in [
+            "media.example.com",
+            "REFERER_SENTINEL",
+            "referer",
+            "master.m3u8",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the browser plan leaked {forbidden}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_stream_route_is_tenant_scoped_and_keeps_stored_headers_upstream() {
+        let upstream = crate::jellyfin::mock::MockJellyfin::start(|_| {
+            crate::jellyfin::mock::Reply::bytes(200, "video/mp4", b"FILM".to_vec())
+        });
+        let server = build_test_server("extension-stream-route");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+        let sentinel = "https://pack.example/STREAM_SENTINEL";
+        let entry = server
+            .app
+            .pstream_proxy
+            .register_owned(
+                crate::ext::pstream_proxy::ProxyOwner {
+                    tenant_id: alice,
+                    extension_id: "app.marquee.aether-plan-test".to_string(),
+                },
+                upstream.base_url().join("film.mp4").expect("upstream"),
+                vec![("referer".to_string(), sentinel.to_string())],
+                Vec::new(),
+            )
+            .expect("entry");
+        // The loopback listener is still gated off: only the authenticated
+        // same-origin route can reach this entry.
+        assert!(
+            server
+                .app
+                .pstream_proxy
+                .proxy_url_for(&entry)
+                .await
+                .is_err(),
+            "no loopback listener may start for a web entry"
+        );
+        let uri = format!("/extension-stream/{entry}");
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed(HttpRequest::builder().method(Method::GET).uri(&uri)))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        for (name, value) in response.headers().iter() {
+            let text = value.to_str().unwrap_or("");
+            assert!(
+                !text.contains("STREAM_SENTINEL") && !text.contains("pack.example"),
+                "response header {name} exposed the stored header: {text}"
+            );
+        }
+        assert_eq!(body_text(response).await, "FILM");
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("referer").map(String::as_str),
+            Some(sentinel),
+            "the stored header belongs in the upstream request only"
+        );
+
+        // Another tenant cannot use the entry id, and never reaches upstream.
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                "bob",
+                HttpRequest::builder().method(Method::GET).uri(&uri),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(upstream.requests().len(), 1);
+
+        // A second tenant's own entry is not reachable by the first tenant.
+        let bob_entry = server
+            .app
+            .pstream_proxy
+            .register_owned(
+                crate::ext::pstream_proxy::ProxyOwner {
+                    tenant_id: bob,
+                    extension_id: "app.marquee.aether-plan-test".to_string(),
+                },
+                upstream.base_url().join("bob.mp4").expect("upstream"),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("bob entry");
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                "alice",
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri(format!("/extension-stream/{bob_entry}")),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(upstream.requests().len(), 1);
+
+        // No proof and the reserved subject are refused before any lookup.
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .body(TestBody::empty())
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                crate::db::scoped::MAINTENANCE_SUBJECT,
+                HttpRequest::builder().method(Method::GET).uri(&uri),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(upstream.requests().len(), 1);
     }
 }

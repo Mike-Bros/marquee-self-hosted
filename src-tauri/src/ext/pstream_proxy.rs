@@ -328,6 +328,19 @@ const FORWARDED_HEADERS: &[&str] = &[
     "content-disposition",
 ];
 
+/// The authenticated same-origin route prefix for extension streams.
+pub const SAME_ORIGIN_STREAM_PREFIX: &str = "/extension-stream";
+
+fn same_origin_stream_path(id: &str) -> String {
+    format!("{SAME_ORIGIN_STREAM_PREFIX}/{id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyOwner {
+    pub tenant_id: i64,
+    pub extension_id: String,
+}
+
 #[derive(Debug, Clone)]
 struct ProxyEntry {
     url: Url,
@@ -335,6 +348,9 @@ struct ProxyEntry {
     /// The origins the owning pack declared in its manifest. A playlist child
     /// or redirect may leave the entry origin only for one of these rules.
     media_origins: Vec<HostRule>,
+    /// The tenant and extension the browser-facing entry was registered for.
+    /// A probe entry has no owner and is never reachable from the web route.
+    owner: Option<ProxyOwner>,
 }
 
 /// What a source check asks for. A headered row takes the loopback route so
@@ -448,10 +464,9 @@ impl PstreamProxy {
     /// Gated construction for the self-hosted server: no loopback listener
     /// is ever bound, so `ensure_base` and `proxy_url_for` fail closed
     /// instead of opening an unauthenticated entry point beside the main
-    /// server. Probes that need the proxy answer unknown. Extension
-    /// commands are not on the web surface yet, and a future same-origin
-    /// extension stream route must replace this gate rather than
-    /// re-enabling the listener.
+    /// server. Probes that need the proxy answer unknown. Browser-facing
+    /// streams use `scoped_url_for` plus the authenticated same-origin
+    /// `/extension-stream` route, never this listener.
     pub fn without_loopback_listener() -> Self {
         let mut proxy = Self::new();
         proxy.loopback_enabled = false;
@@ -510,6 +525,29 @@ impl PstreamProxy {
         headers: Vec<(String, String)>,
         media_origins: Vec<HostRule>,
     ) -> AppResult<String> {
+        self.insert_entry(None, url, headers, media_origins)
+    }
+
+    /// Register a browser-facing entry for one tenant and extension. The
+    /// owner is the only thing the authenticated same-origin route trusts, and
+    /// it is recorded here in Rust, never supplied by the page.
+    pub fn register_owned(
+        &self,
+        owner: ProxyOwner,
+        url: Url,
+        headers: Vec<(String, String)>,
+        media_origins: Vec<HostRule>,
+    ) -> AppResult<String> {
+        self.insert_entry(Some(owner), url, headers, media_origins)
+    }
+
+    fn insert_entry(
+        &self,
+        owner: Option<ProxyOwner>,
+        url: Url,
+        headers: Vec<(String, String)>,
+        media_origins: Vec<HostRule>,
+    ) -> AppResult<String> {
         let id = crate::proxy::random_hex(8)?;
         if let Ok(mut entries) = self.entries.try_lock() {
             entries.insert(
@@ -518,10 +556,70 @@ impl PstreamProxy {
                     url,
                     headers: sanitize_headers(headers),
                     media_origins,
+                    owner,
                 },
             );
         }
         Ok(id)
+    }
+
+    /// The browser-facing URL for one owned entry. The loopback listener is
+    /// never started when it is disabled: the authenticated same-origin route
+    /// is the only door. The entry owner is checked so a plan cannot hand out
+    /// another tenant's entry id.
+    pub async fn scoped_url_for(&self, owner: &ProxyOwner, id: &str) -> AppResult<String> {
+        {
+            let entries = self.entries.lock().await;
+            let entry = entries.get(id).ok_or_else(|| {
+                AppError::media_playback_proxy("The extension stream is unavailable.")
+            })?;
+            if entry.owner.as_ref() != Some(owner) {
+                return Err(AppError::media_playback_proxy(
+                    "The extension stream is unavailable.",
+                ));
+            }
+        }
+        if self.loopback_enabled {
+            self.proxy_url_for(id).await
+        } else {
+            Ok(same_origin_stream_path(id))
+        }
+    }
+
+    /// Serve one browser-facing entry over the authenticated same-origin route.
+    ///
+    /// Ownership is checked against the resolved tenant before anything is
+    /// fetched: an entry registered for another tenant, or a probe entry with
+    /// no owner, answers not found exactly like an unknown id. The forwarding
+    /// core then runs with the same redirect, header, cookie and body rules as
+    /// the loopback listener, minus the loopback path token.
+    pub async fn serve_same_origin(&self, tenant_id: i64, id: &str, request: Request) -> Response {
+        if !valid_entry_id(id) {
+            return plain(StatusCode::NOT_FOUND, "That extension stream is unknown.");
+        }
+        let entry = {
+            let entries = self.entries.lock().await;
+            entries.get(id).cloned()
+        };
+        let Some(entry) = entry else {
+            return plain(StatusCode::NOT_FOUND, "That extension stream is unknown.");
+        };
+        if entry
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.tenant_id != tenant_id)
+        {
+            return plain(StatusCode::NOT_FOUND, "That extension stream is unknown.");
+        }
+        let state = ProxyState {
+            base: EntryBase::SameOrigin,
+            entries: Arc::clone(&self.entries),
+            client: self.client.clone(),
+            permits: Arc::clone(&self.permits),
+            cookies: Arc::clone(&self.cookies),
+            challenges: Arc::clone(&self.challenges),
+        };
+        forward_entry(Arc::new(state), id.to_string(), entry, request).await
     }
 
     pub async fn proxy_url_for(&self, id: &str) -> AppResult<String> {
@@ -557,8 +655,10 @@ impl PstreamProxy {
         let port = addr.port();
         let base_url = format!("http://127.0.0.1:{port}/{token}");
         let state = ProxyState {
-            token: token.clone(),
-            port,
+            base: EntryBase::Loopback {
+                token: token.clone(),
+                port,
+            },
             entries: Arc::clone(&self.entries),
             client: self.client.clone(),
             permits: Arc::clone(&self.permits),
@@ -623,21 +723,28 @@ impl PstreamProxy {
 
     async fn peek_fetch(&self, target: PeekTarget<'_>, kind: ProbeKind) -> PlaybackFormatHint {
         let declared = stream_kind(kind);
-        let (fetch_url, direct) = match target {
+        let (fetch_url, direct, stored) = match target {
             PeekTarget::Direct(url) => {
                 if public_https_url(url.as_str()).is_none() {
                     return PlaybackFormatHint::default();
                 }
-                (url.to_string(), true)
+                (url.to_string(), true, Vec::new())
             }
             PeekTarget::Proxy(id) => {
-                if id.len() != 16 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                if !valid_entry_id(id) {
                     return PlaybackFormatHint::default();
                 }
-                match self.proxy_url_for(id).await {
-                    Ok(url) => (url, false),
-                    Err(_) => return PlaybackFormatHint::default(),
-                }
+                let entry = {
+                    let entries = self.entries.lock().await;
+                    entries.get(id).cloned()
+                };
+                let Some(entry) = entry else {
+                    return PlaybackFormatHint::default();
+                };
+                // Read the entry's own origin with its stored headers. This
+                // needs no loopback listener, so the same peek works on the
+                // server where only the authenticated same-origin route exists.
+                (entry.url.to_string(), false, entry.headers)
             }
         };
         let request = |range: bool| {
@@ -647,6 +754,9 @@ impl PstreamProxy {
                 .header(ACCEPT_ENCODING, "identity");
             if direct {
                 request = request.header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT);
+            }
+            for (name, value) in &stored {
+                request = request.header(name.as_str(), value.as_str());
             }
             if range {
                 request = request.header(RANGE, format!("bytes=0-{}", MAX_HINT_PREFIX_BYTES - 1));
@@ -782,10 +892,29 @@ impl Default for PstreamProxy {
     }
 }
 
+/// Where a proxied entry's own URL lives. The loopback listener serves
+/// `http://127.0.0.1:{port}/{token}/pstream/{id}`; the self-hosted server serves
+/// the authenticated same-origin `/extension-stream/{id}` instead.
+#[derive(Clone)]
+enum EntryBase {
+    Loopback { token: String, port: u16 },
+    SameOrigin,
+}
+
+impl EntryBase {
+    fn entry_url(&self, id: &str) -> String {
+        match self {
+            Self::Loopback { token, port } => {
+                format!("http://127.0.0.1:{port}/{token}/pstream/{id}")
+            }
+            Self::SameOrigin => same_origin_stream_path(id),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ProxyState {
-    token: String,
-    port: u16,
+    base: EntryBase,
     entries: Arc<Mutex<HashMap<String, ProxyEntry>>>,
     client: reqwest::Client,
     permits: Arc<tokio::sync::Semaphore>,
@@ -794,31 +923,25 @@ struct ProxyState {
 }
 
 async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
-    if !host_allowed(request.headers(), state.port) {
-        return plain(StatusCode::FORBIDDEN, "Invalid proxy host.");
-    }
-    if request.method() == Method::OPTIONS {
-        return cors_preflight();
-    }
-    if *request.method() != Method::GET && *request.method() != Method::HEAD {
-        return plain(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "Only GET and HEAD are proxied.",
-        );
-    }
-    let path = request.uri().path().to_string();
-    let Some(id) = request_id(&path, &state.token) else {
+    let EntryBase::Loopback { token, port } = &state.base else {
         return plain(
             StatusCode::NOT_FOUND,
             "No extension stream matches this path.",
         );
     };
-    if query_has_token(request.uri().query()) {
-        return plain(
-            StatusCode::BAD_REQUEST,
-            "The proxy does not accept a token query.",
-        );
+    if !host_allowed(request.headers(), *port) {
+        return plain(StatusCode::FORBIDDEN, "Invalid proxy host.");
     }
+    if request.method() == Method::OPTIONS {
+        return cors_preflight();
+    }
+    let path = request.uri().path().to_string();
+    let Some(id) = request_id(&path, token) else {
+        return plain(
+            StatusCode::NOT_FOUND,
+            "No extension stream matches this path.",
+        );
+    };
     let entry = {
         let entries = state.entries.lock().await;
         entries.get(&id).cloned()
@@ -826,6 +949,34 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
     let Some(entry) = entry else {
         return plain(StatusCode::NOT_FOUND, "That extension stream is unknown.");
     };
+    forward_entry(state, id, entry, request).await
+}
+
+fn valid_entry_id(id: &str) -> bool {
+    id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The forwarding core shared by the loopback listener and the authenticated
+/// same-origin route. The path token check belongs to the caller; everything
+/// after the entry lookup lives here.
+async fn forward_entry(
+    state: Arc<ProxyState>,
+    id: String,
+    entry: ProxyEntry,
+    request: Request,
+) -> Response {
+    if *request.method() != Method::GET && *request.method() != Method::HEAD {
+        return plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Only GET and HEAD are proxied.",
+        );
+    }
+    if query_has_token(request.uri().query()) {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "The proxy does not accept a token query.",
+        );
+    }
     let permit = match state.permits.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "The proxy is busy."),
@@ -1296,14 +1447,14 @@ async fn forward_playlist(
             )
         }
     };
-    let proxy_base = format!("http://127.0.0.1:{}/{}", state.port, state.token);
     let rewritten = match rewrite_playlist(
         &text,
         upstream,
-        &proxy_base,
+        &state.base,
         &state.entries,
         &entry.headers,
         &entry.media_origins,
+        entry.owner.clone(),
     )
     .await
     {
@@ -1333,13 +1484,15 @@ async fn forward_playlist(
     build_response(status, headers, Body::from(rewritten))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rewrite_playlist(
     body: &str,
     playlist_url: &Url,
-    proxy_base: &str,
+    base: &EntryBase,
     entries: &Arc<Mutex<HashMap<String, ProxyEntry>>>,
     headers: &[(String, String)],
     media_origins: &[HostRule],
+    owner: Option<ProxyOwner>,
 ) -> Result<String, ()> {
     let mut output = String::with_capacity(body.len() + 128);
     let mut wrote = false;
@@ -1350,10 +1503,11 @@ async fn rewrite_playlist(
         let rewritten = rewrite_playlist_line(
             line,
             playlist_url,
-            proxy_base,
+            base,
             entries,
             headers,
             media_origins,
+            owner.clone(),
         )
         .await?;
         output.push_str(&rewritten);
@@ -1365,13 +1519,15 @@ async fn rewrite_playlist(
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rewrite_playlist_line(
     line: &str,
     playlist_url: &Url,
-    proxy_base: &str,
+    base: &EntryBase,
     entries: &Arc<Mutex<HashMap<String, ProxyEntry>>>,
     headers: &[(String, String)],
     media_origins: &[HostRule],
+    owner: Option<ProxyOwner>,
 ) -> Result<String, ()> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1393,10 +1549,11 @@ async fn rewrite_playlist_line(
             let rewritten = register_rewritten_url(
                 &line[start..end],
                 playlist_url,
-                proxy_base,
+                base,
                 entries,
                 headers,
                 media_origins,
+                owner.clone(),
             )
             .await?;
             out.push_str(&rewritten);
@@ -1408,21 +1565,24 @@ async fn rewrite_playlist_line(
     register_rewritten_url(
         trimmed,
         playlist_url,
-        proxy_base,
+        base,
         entries,
         headers,
         media_origins,
+        owner,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn register_rewritten_url(
     raw: &str,
     playlist_url: &Url,
-    proxy_base: &str,
+    base: &EntryBase,
     entries: &Arc<Mutex<HashMap<String, ProxyEntry>>>,
     headers: &[(String, String)],
     media_origins: &[HostRule],
+    owner: Option<ProxyOwner>,
 ) -> Result<String, ()> {
     let mut trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1468,10 +1628,13 @@ async fn register_rewritten_url(
                         url,
                         headers: headers.to_vec(),
                         media_origins: media_origins.to_vec(),
+                        // A playlist child of an owned entry keeps the owner,
+                        // so the same tenant can fetch it from the web route.
+                        owner: owner.clone(),
                     },
                 );
             }
-            return Ok(format!("{proxy_base}/pstream/{id}"));
+            return Ok(base.entry_url(&id));
         }
         if !scheme.is_empty()
             && scheme
@@ -1525,10 +1688,11 @@ async fn register_rewritten_url(
                 url: resolved,
                 headers: headers.to_vec(),
                 media_origins: media_origins.to_vec(),
+                owner,
             },
         );
     }
-    Ok(format!("{proxy_base}/pstream/{id}"))
+    Ok(base.entry_url(&id))
 }
 
 fn same_origin_for_hls(playlist: &Url, candidate: &Url) -> bool {
@@ -1636,6 +1800,77 @@ mod tests {
         assert!(request_id("/wrong/pstream/0123456789abcdef", "abc123").is_none());
         assert!(request_id("/abc123/pstream/short", "abc123").is_none());
         assert!(request_id("/abc123/pstream/0123456789abcdef/extra", "abc123").is_none());
+    }
+
+    /// Decision 3: without the loopback listener, an owned entry gets the
+    /// authenticated same-origin path, an owner mismatch is refused, and a
+    /// probe entry with no owner is never browser reachable.
+    #[tokio::test]
+    async fn scoped_url_for_is_same_origin_without_a_listener_and_checks_the_owner() {
+        let proxy = PstreamProxy::without_loopback_listener();
+        let owner = ProxyOwner {
+            tenant_id: 7,
+            extension_id: "app.marquee.test".to_string(),
+        };
+        let id = proxy
+            .register_owned(
+                owner.clone(),
+                Url::parse("https://media.example.com/film.mp4").expect("url"),
+                vec![("referer".to_string(), "https://pack.example/".to_string())],
+                Vec::new(),
+            )
+            .expect("entry");
+        assert!(
+            proxy.ensure_base().await.is_err(),
+            "the loopback listener must stay gated off"
+        );
+        let url = proxy
+            .scoped_url_for(&owner, &id)
+            .await
+            .expect("same-origin url");
+        assert_eq!(url, format!("/extension-stream/{id}"));
+        let other = ProxyOwner {
+            tenant_id: 8,
+            extension_id: owner.extension_id.clone(),
+        };
+        assert!(proxy.scoped_url_for(&other, &id).await.is_err());
+        let probe = proxy
+            .register(
+                Url::parse("https://media.example.com/probe.mp4").expect("url"),
+                Vec::new(),
+            )
+            .expect("probe");
+        assert!(
+            proxy.scoped_url_for(&owner, &probe).await.is_err(),
+            "an ownerless probe entry is not browser reachable"
+        );
+    }
+
+    /// A rewritten playlist child inherits the parent owner so the same
+    /// tenant can fetch it from the same-origin route.
+    #[tokio::test]
+    async fn playlist_children_keep_the_entry_owner() {
+        let entries = Arc::new(Mutex::new(HashMap::new()));
+        let playlist = Url::parse("https://hls.example.com/master.m3u8").expect("playlist");
+        let owner = ProxyOwner {
+            tenant_id: 3,
+            extension_id: "app.marquee.test".to_string(),
+        };
+        let rewritten = register_rewritten_url(
+            "https://hls.example.com/720.ts",
+            &playlist,
+            &EntryBase::SameOrigin,
+            &entries,
+            &[],
+            &[],
+            Some(owner.clone()),
+        )
+        .await
+        .expect("rewrite");
+        assert!(rewritten.starts_with("/extension-stream/"), "{rewritten}");
+        let entries = entries.lock().await;
+        let child = entries.values().next().expect("child entry");
+        assert_eq!(child.owner, Some(owner));
     }
 
     #[test]
@@ -2140,18 +2375,15 @@ mod tests {
     async fn playlist_rewrite_rejects_escape_and_foreign_host() {
         let entries = Arc::new(Mutex::new(HashMap::new()));
         let playlist = Url::parse("https://api.example.com/hls/master.m3u8").expect("playlist");
+        let base = EntryBase::Loopback {
+            token: "token".to_string(),
+            port: 9,
+        };
         for raw in ["../secret.m3u8", "a/../../secret.m3u8", "./../secret.m3u8"] {
             assert!(
-                register_rewritten_url(
-                    raw,
-                    &playlist,
-                    "http://127.0.0.1:9/token",
-                    &entries,
-                    &[],
-                    &[]
-                )
-                .await
-                .is_err(),
+                register_rewritten_url(raw, &playlist, &base, &entries, &[], &[], None)
+                    .await
+                    .is_err(),
                 "escape was accepted: {raw}"
             );
         }
@@ -2159,10 +2391,11 @@ mod tests {
             register_rewritten_url(
                 "https://evil.example.com/seg.ts",
                 &playlist,
-                "http://127.0.0.1:9/token",
+                &base,
                 &entries,
                 &[],
-                &[]
+                &[],
+                None
             )
             .await
             .is_err(),
@@ -2186,15 +2419,12 @@ mod tests {
         origins: &[HostRule],
     ) -> (Result<String, ()>, Arc<Mutex<HashMap<String, ProxyEntry>>>) {
         let entries = Arc::new(Mutex::new(HashMap::new()));
-        let result = register_rewritten_url(
-            raw,
-            playlist,
-            "http://127.0.0.1:9/token",
-            &entries,
-            &[],
-            origins,
-        )
-        .await;
+        let base = EntryBase::Loopback {
+            token: "token".to_string(),
+            port: 9,
+        };
+        let result =
+            register_rewritten_url(raw, playlist, &base, &entries, &[], origins, None).await;
         (result, entries)
     }
 
