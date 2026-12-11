@@ -20,14 +20,14 @@ use crate::db::scoped::{self, Scope};
 use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
     summary_from_row, Bootstrap, BrowseInput, BrowsePage, CalendarInput, CalendarPayload,
-    ContinueListInput, HistoryClearResult, HistoryListInput, HomePayload, LibraryEntryDto,
-    LibraryListInput, LibraryUpsertInput, MediaServerSummary, ProgressSetInput, ProgressSummary,
-    ProviderDto, SearchInput, SearchPage, SeasonDetailDto, SeasonDetailInput, Section, SourceState,
-    TitleDetail, TitleDetailInput, TitleSummary,
+    ContinueListInput, ExtVerifyInput, ExtVerifyResult, HistoryClearResult, HistoryListInput,
+    HomePayload, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, MediaServerSummary,
+    ProgressSetInput, ProgressSummary, ProviderDto, SearchInput, SearchPage, SeasonDetailDto,
+    SeasonDetailInput, Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 use crate::ext::install::ExtensionInspect;
-use crate::ext::pstream::PstreamPlanInput;
+use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
 use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry};
 use crate::player::PlaybackPlan;
 use crate::state::AppState;
@@ -89,6 +89,12 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "extension_toggle" => to_value(extension_toggle(state, scope, &args).await?),
         "extension_health" => to_value(extension_health(state, scope, &args).await?),
         "extension_logs" => to_value(extension_logs(state, scope, &args).await?),
+        "extension_verify" => to_value(extension_verify(state, scope, &args).await?),
+        // The bundled frontend calls extension_progress. Both names reach the
+        // same tenant-bound handler; the _set name stays for compatibility.
+        "extension_progress" | "extension_progress_set" => {
+            to_value(extension_progress_set(state, scope, &args).await?)
+        }
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -997,6 +1003,22 @@ struct ExtensionLogsArgs {
     limit: Option<u32>,
 }
 
+/// Verify and progress take one input object of ids, indices and progress
+/// values. The wrapper refuses any other top-level key, and the input types
+/// refuse unknown fields, so a URL, header, token or local path can never ride
+/// along from the WebView.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionVerifyArgs {
+    input: ExtVerifyInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionProgressArgs {
+    input: PstreamProgressInput,
+}
+
 fn strict_input<T>(args: &Value) -> AppResult<T>
 where
     T: serde::de::DeserializeOwned,
@@ -1105,4 +1127,36 @@ async fn extension_logs(
         .extensions
         .logs_scoped(scope, extension_id_arg(&input.extension_id)?, input.limit)
         .await
+}
+
+/// Verify every source row of one installed extension. The page names ids and
+/// indices only; Rust re-resolves the package in the caller's tenant and probes
+/// the URLs the package itself returned. The result carries row status and
+/// format hints, never code, manifest JSON, storage values or upstream headers.
+async fn extension_verify(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<ExtVerifyResult> {
+    let input: ExtensionVerifyArgs = strict_input(args)?;
+    state
+        .extensions
+        .verify_scoped(
+            std::sync::Arc::clone(&state.pstream_proxy),
+            scope,
+            input.input,
+        )
+        .await
+}
+
+/// Save extension playback progress for the caller. The extension row and
+/// every written playback, history and library row bind the caller's tenant; a
+/// cross-tenant extension id answers not found.
+async fn extension_progress_set(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<ProgressSummary> {
+    let input: ExtensionProgressArgs = strict_input(args)?;
+    state.extensions.progress_scoped(scope, input.input).await
 }

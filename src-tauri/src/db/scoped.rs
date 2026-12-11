@@ -613,6 +613,17 @@ pub fn extension_record_health(
     crate::db::extensions::record_health(conn, scope.tenant_id, extension_id, ok, message)
 }
 
+/// Save extension playback progress for the caller's tenant. The copied
+/// player path writes the maintenance tenant by default; this wrapper names
+/// the resolved tenant on every playback, history and library row.
+pub fn extension_progress_set(
+    conn: &mut Connection,
+    scope: Scope,
+    write: crate::db::stremio::ProgressWrite<'_>,
+) -> AppResult<ProgressSummary> {
+    crate::db::stremio::stremio_progress_set_for_tenant(conn, scope.tenant_id, write)
+}
+
 pub fn continue_list(
     conn: &Connection,
     scope: Scope,

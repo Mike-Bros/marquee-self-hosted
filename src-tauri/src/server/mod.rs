@@ -1520,6 +1520,74 @@ mod tests {
             .expect("seed extension");
     }
 
+    /// Install one enabled community pstream package in one tenant whose
+    /// resolve returns one header-bearing file row. The manifest, code and
+    /// storage carry the existing leak sentinels, and the code would throw if
+    /// resolve ran twice or if the embed stage ran at all.
+    fn seed_verifiable_extension(server: &TestServer, tenant_id: i64, id: &str) {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let manifest = serde_json::json!({
+                    "id": id,
+                    "name": "Verify Pack",
+                    "version": "1.0.0",
+                    "apiVersion": "1.1",
+                    "kind": "provider",
+                    "entry": "index.js",
+                    "capabilities": ["pstream"],
+                    "metadata": {
+                        "description": EXTENSION_MANIFEST_SENTINEL,
+                        "homepage": "https://example.com/verify"
+                    },
+                    "availability": { "regions": ["US"] },
+                    "stream": { "kinds": ["mp4"] },
+                    "legal": { "kind": "third-party-explicit" },
+                    "permissions": {
+                        "network": true,
+                        "mediaOrigins": ["https://media.example.com"],
+                        "storageKb": 128
+                    }
+                })
+                .to_string();
+                let code = format!(
+                    "const marker = \"{EXTENSION_CODE_SENTINEL}\";\n\
+                     let calls = 0;\n\
+                     globalThis.marquee = {{\n\
+                       \"pstream.resolve\": () => {{\n\
+                         calls += 1;\n\
+                         if (calls > 1) throw new Error(\"RESOLVE_RAN_TWICE\");\n\
+                         return {{ streams: [{{ url: \"https://media.example.com/film.mp4\", kind: \"mp4\", headers: {{ referer: \"REFERER_SENTINEL\" }} }}], embeds: [] }};\n\
+                       }},\n\
+                       \"pstream.embed\": () => {{ throw new Error(\"EMBED_RAN\"); }}\n\
+                     }};"
+                );
+                let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(code.as_bytes()));
+                conn.execute(
+                    "INSERT INTO extensions
+                       (tenant_id, id, name, version, api_version, manifest_json, code,
+                        code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+                     VALUES (?1, ?2, 'Verify Pack', '1.0.0', '1.1', ?3, ?4, ?5,
+                             'community', 1, 128, 100, 200)",
+                    rusqlite::params![tenant_id, id, manifest, code.as_bytes(), sha],
+                )?;
+                conn.execute(
+                    "INSERT INTO extension_storage
+                       (tenant_id, extension_id, key, value, value_bytes, updated_at)
+                     VALUES (?1, ?2, 'blob', ?3, ?4, 0)",
+                    rusqlite::params![
+                        tenant_id,
+                        id,
+                        EXTENSION_STORAGE_SENTINEL.as_bytes(),
+                        EXTENSION_STORAGE_SENTINEL.len() as i64
+                    ],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .expect("seed verifiable extension");
+    }
+
     fn extension_ids(items: &serde_json::Value) -> Vec<String> {
         items
             .as_array()
@@ -1727,11 +1795,12 @@ mod tests {
         id
     }
 
-    async fn seed_known_hint(server: &TestServer, extension_id: &str) {
+    async fn seed_known_hint(server: &TestServer, tenant_id: i64, extension_id: &str) {
         server
             .app
             .extensions
             .seed_verify_hint(
+                tenant_id,
                 extension_id,
                 550,
                 "movie",
@@ -1752,14 +1821,49 @@ mod tests {
         )
     }
 
+    fn extension_verify_payload(extension_id: &str) -> String {
+        format!(
+            r#"{{"command":"extension_verify","args":{{"input":{{"extensionId":"{extension_id}","tmdbId":550,"type":"movie","season":null,"episode":null,"imdbId":null}}}}}}"#
+        )
+    }
+
+    fn extension_progress_command_payload(
+        command: &str,
+        extension_id: &str,
+        event: &str,
+        position_sec: i64,
+        duration_sec: i64,
+    ) -> String {
+        format!(
+            r#"{{"command":"{command}","args":{{"input":{{"extensionId":"{extension_id}","tmdbId":550,"type":"movie","season":null,"episode":null,"event":"{event}","positionSec":{position_sec},"durationSec":{duration_sec},"paused":false}}}}}}"#
+        )
+    }
+
+    fn extension_progress_payload(
+        extension_id: &str,
+        event: &str,
+        position_sec: i64,
+        duration_sec: i64,
+    ) -> String {
+        extension_progress_command_payload(
+            "extension_progress_set",
+            extension_id,
+            event,
+            position_sec,
+            duration_sec,
+        )
+    }
+
     #[tokio::test]
     async fn extension_import_and_fork_commands_stay_not_implemented() {
         let server = build_test_server("extension-501");
         for command in [
             "extension_run",
             "extension_open",
-            "extension_verify",
-            "extension_progress_set",
+            "browser_check_probe",
+            "browser_check_open",
+            "browser_check_poll",
+            "browser_check_cancel",
             "aether_pack_import",
             "fork_registry_preview",
             "fork_registry_import",
@@ -1774,6 +1878,417 @@ mod tests {
                 "{command} must stay 501 in this slice: {value}"
             );
             assert_eq!(value["code"], serde_json::json!("NOT_IMPLEMENTED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_verify_and_progress_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("extension-verify-progress-subject");
+        for payload in [
+            extension_verify_payload("test.pack.verify"),
+            extension_progress_payload("test.pack.progress", "progress", 1, 100),
+        ] {
+            let request = HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/invoke")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(TestBody::from(payload.clone()))
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "a command without front proxy proof must be refused"
+            );
+            for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+                let (status, value) = invoke_json(&server, subject, &payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused: {value}"
+                );
+                assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_verify_and_progress_reject_a_url_header_token_or_path_from_the_webview() {
+        let server = build_test_server("extension-verify-progress-forbidden");
+        let _alice = claim_tenant(&server, "alice");
+        let verify = |extra: &str| {
+            format!(
+                r#"{{"command":"extension_verify","args":{{"input":{{"extensionId":"test.pack.verify","tmdbId":550,"type":"movie"{extra}}}}}}}"#
+            )
+        };
+        let progress = |extra: &str| {
+            format!(
+                r#"{{"command":"extension_progress_set","args":{{"input":{{"extensionId":"test.pack.progress","tmdbId":550,"type":"movie","event":"progress","positionSec":1,"durationSec":100{extra}}}}}}}"#
+            )
+        };
+        let payloads = [
+            verify(r#","url":"https://evil.example/film.mp4""#),
+            verify(r#","headers":{"referer":"https://evil.example/"}"#),
+            verify(r#","token":"secret-token""#),
+            verify(r#","path":"C:\\media\\film.mp4""#),
+            // A URL cannot stand in for an IMDb id either.
+            verify(r#","imdbId":"https://evil.example/""#),
+            // Extra top-level arguments are refused too.
+            r#"{"command":"extension_verify","args":{"input":{"extensionId":"test.pack.verify","tmdbId":550,"type":"movie"},"url":"https://evil.example/"}}"#.to_string(),
+            progress(r#","url":"https://evil.example/film.mp4""#),
+            progress(r#","headers":{"referer":"https://evil.example/"}"#),
+            progress(r#","token":"secret-token""#),
+            progress(r#","path":"C:\\media\\film.mp4""#),
+            r#"{"command":"extension_progress_set","args":{"input":{"extensionId":"test.pack.progress","tmdbId":550,"type":"movie","event":"progress","positionSec":1,"durationSec":100},"path":"C:\\media\\film.mp4"}}"#.to_string(),
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be rejected: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_verify_answers_not_found_for_a_cross_tenant_extension_id() {
+        let server = build_test_server("extension-verify-scope");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        seed_verifiable_extension(&server, alice, "test.alice.verify");
+
+        let (status, value) = invoke_json(
+            &server,
+            "bob",
+            &extension_verify_payload("test.alice.verify"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // The same row is usable by its own tenant, so not found is tenancy,
+        // not a broken seed.
+        let (status, value) = invoke_json(
+            &server,
+            "alice",
+            &extension_verify_payload("test.alice.verify"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+    }
+
+    #[tokio::test]
+    async fn extension_verify_runs_one_real_resolve_and_leaks_no_package_secrets() {
+        let server = build_test_server("extension-verify-real");
+        let alice = claim_tenant(&server, "alice");
+        seed_verifiable_extension(&server, alice, "test.alice.verify");
+
+        let (status, result) = invoke_json(
+            &server,
+            "alice",
+            &extension_verify_payload("test.alice.verify"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {result}");
+        let rows = result["results"].as_array().expect("verify rows");
+        assert_eq!(rows.len(), 1, "one resolved row is probed: {result}");
+        assert_eq!(rows[0]["index"], serde_json::json!(0));
+        assert_eq!(rows[0]["kind"], serde_json::json!("mp4"));
+        assert_eq!(rows[0]["alive"], serde_json::json!(false));
+        // A row that needs the loopback proxy cannot be probed on the web
+        // surface, so it is unknown, not proven dead.
+        assert_eq!(rows[0]["detail"], serde_json::json!("unverified"));
+        assert!(
+            server.app.pstream_proxy.ensure_base().await.is_err(),
+            "verify must never start the loopback listener"
+        );
+
+        let text = serde_json::to_string(&result).expect("verify json");
+        for forbidden in [
+            EXTENSION_CODE_SENTINEL,
+            EXTENSION_MANIFEST_SENTINEL,
+            EXTENSION_STORAGE_SENTINEL,
+            "media.example.com",
+            "REFERER_SENTINEL",
+            "RESOLVE_RAN_TWICE",
+            "EMBED_RAN",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the verify result leaked {forbidden}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_progress_saves_in_the_caller_tenant_and_cross_tenant_is_not_found() {
+        let server = build_test_server("extension-progress-scope");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+        seed_tmdb_movie(&server, 550);
+        seed_extension(&server, alice, "test.alice.progress", "Alice Progress");
+
+        let (status, saved) = invoke_json(
+            &server,
+            "alice",
+            &extension_progress_payload("test.alice.progress", "progress", 30, 100),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {saved}");
+        assert_eq!(saved["percent"], serde_json::json!(30));
+        assert_eq!(saved["positionSec"], serde_json::json!(30));
+
+        let (position, alice_rows, bob_rows) = server
+            .app
+            .db
+            .with_conn(|conn| {
+                let position: i64 = conn.query_row(
+                    "SELECT position_sec FROM playback_state
+                      WHERE tenant_id = ?1 AND episode_id = 0
+                        AND title_id = (SELECT title_id FROM external_ids
+                                        WHERE source = 'tmdb' AND external_id = '550'
+                                          AND kind = 'movie')",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let alice_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let bob_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [bob],
+                    |row| row.get(0),
+                )?;
+                Ok::<_, AppError>((position, alice_rows, bob_rows))
+            })
+            .expect("progress rows");
+        assert_eq!(position, 30);
+        assert_eq!(alice_rows, 1);
+        assert_eq!(bob_rows, 0, "nothing may be written into another tenant");
+
+        // A cross-tenant target answers not found and writes nothing.
+        let (status, value) = invoke_json(
+            &server,
+            "bob",
+            &extension_progress_payload("test.alice.progress", "progress", 30, 100),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        let bob_rows: i64 = server
+            .app
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [bob],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+            })
+            .expect("bob rows");
+        assert_eq!(bob_rows, 0);
+
+        // The existing completion rule still applies: stopped at 95 percent of
+        // a film completes it and records history in the caller's tenant only.
+        let (status, stopped) = invoke_json(
+            &server,
+            "alice",
+            &extension_progress_payload("test.alice.progress", "stopped", 95, 100),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {stopped}");
+        let (completed, source, history, bob_history) = server
+            .app
+            .db
+            .with_conn(|conn| {
+                let completed: i64 = conn.query_row(
+                    "SELECT completed FROM playback_state
+                      WHERE tenant_id = ?1 AND episode_id = 0
+                        AND title_id = (SELECT title_id FROM external_ids
+                                        WHERE source = 'tmdb' AND external_id = '550'
+                                          AND kind = 'movie')",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let source: String = conn.query_row(
+                    "SELECT source_id FROM history
+                      WHERE tenant_id = ?1 AND deleted_at IS NULL
+                      ORDER BY watched_at DESC LIMIT 1",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let history: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM history WHERE tenant_id = ?1",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let bob_history: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM history WHERE tenant_id = ?1",
+                    [bob],
+                    |row| row.get(0),
+                )?;
+                Ok::<_, AppError>((completed, source, history, bob_history))
+            })
+            .expect("history rows");
+        assert_eq!(completed, 1);
+        assert_eq!(source, "test.alice.progress");
+        assert_eq!(history, 1);
+        assert_eq!(bob_history, 0);
+    }
+
+    #[tokio::test]
+    async fn extension_progress_command_saves_in_the_caller_tenant_and_cross_tenant_is_not_found() {
+        let server = build_test_server("extension-progress-command-scope");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+        seed_tmdb_movie(&server, 550);
+        seed_extension(&server, alice, "test.alice.progress", "Alice Progress");
+
+        let (status, saved) = invoke_json(
+            &server,
+            "alice",
+            &extension_progress_command_payload(
+                "extension_progress",
+                "test.alice.progress",
+                "progress",
+                30,
+                100,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {saved}");
+        assert_eq!(saved["positionSec"], serde_json::json!(30));
+        assert_eq!(saved["durationSec"], serde_json::json!(100));
+        assert_eq!(saved["percent"], serde_json::json!(30));
+
+        let (position, alice_rows, bob_rows) = server
+            .app
+            .db
+            .with_conn(|conn| {
+                let position: i64 = conn.query_row(
+                    "SELECT position_sec FROM playback_state
+                      WHERE tenant_id = ?1 AND episode_id = 0
+                        AND title_id = (SELECT title_id FROM external_ids
+                                        WHERE source = 'tmdb' AND external_id = '550'
+                                          AND kind = 'movie')",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let alice_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [alice],
+                    |row| row.get(0),
+                )?;
+                let bob_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [bob],
+                    |row| row.get(0),
+                )?;
+                Ok::<_, AppError>((position, alice_rows, bob_rows))
+            })
+            .expect("progress rows");
+        assert_eq!(position, 30);
+        assert_eq!(alice_rows, 1);
+        assert_eq!(bob_rows, 0, "nothing may be written into another tenant");
+
+        // A cross-tenant target answers not found and writes nothing.
+        let (status, value) = invoke_json(
+            &server,
+            "bob",
+            &extension_progress_command_payload(
+                "extension_progress",
+                "test.alice.progress",
+                "progress",
+                30,
+                100,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        let bob_rows: i64 = server
+            .app
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM playback_state WHERE tenant_id = ?1",
+                    [bob],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+            })
+            .expect("bob rows");
+        assert_eq!(bob_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn extension_progress_command_refuses_bad_proof_and_webview_fields() {
+        let server = build_test_server("extension-progress-command-refuse");
+        let _alice = claim_tenant(&server, "alice");
+        let payload = extension_progress_command_payload(
+            "extension_progress",
+            "test.pack.progress",
+            "progress",
+            1,
+            100,
+        );
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(payload.clone()))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a command without front proxy proof must be refused"
+        );
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+
+        let progress = |extra: &str| {
+            format!(
+                r#"{{"command":"extension_progress","args":{{"input":{{"extensionId":"test.pack.progress","tmdbId":550,"type":"movie","event":"progress","positionSec":1,"durationSec":100{extra}}}}}}}"#
+            )
+        };
+        let payloads = [
+            progress(r#","url":"https://evil.example/film.mp4""#),
+            progress(r#","headers":{"referer":"https://evil.example/"}"#),
+            progress(r#","token":"secret-token""#),
+            progress(r#","path":"C:\\media\\film.mp4""#),
+            r#"{"command":"extension_progress","args":{"input":{"extensionId":"test.pack.progress","tmdbId":550,"type":"movie","event":"progress","positionSec":1,"durationSec":100},"path":"C:\\media\\film.mp4"}}"#.to_string(),
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be rejected: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
         }
     }
 
@@ -1846,7 +2361,7 @@ mod tests {
         let _bob = claim_tenant(&server, "bob");
         seed_tmdb_movie(&server, 550);
         let id = seed_aether_pack(&server, alice, AETHER_PLAN_TEST_PACK);
-        seed_known_hint(&server, &id).await;
+        seed_known_hint(&server, alice, &id).await;
         let payload = extension_plan_payload(&id);
 
         let (status, value) = invoke_json(&server, "bob", &payload).await;
@@ -1870,7 +2385,7 @@ mod tests {
         let tenant = claim_tenant(&server, "alice");
         seed_tmdb_movie(&server, 550);
         let id = seed_aether_pack(&server, tenant, AETHER_PLAN_TEST_PACK);
-        seed_known_hint(&server, &id).await;
+        seed_known_hint(&server, tenant, &id).await;
 
         let (status, plan) = invoke_json(&server, "alice", &extension_plan_payload(&id)).await;
         assert_eq!(status, StatusCode::OK, "unexpected body: {plan}");

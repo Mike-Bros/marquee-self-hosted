@@ -186,3 +186,43 @@ This writeback session re-ran `cargo fmt --all -- --check` (exit 0), `cargo clip
 - Smaller coverage gaps were closed by code inspection rather than separate tests, including a smuggled role or `tenantId` in remove args and a cross-tenant inspect diff.
 
 If the desktop core is ever resynced from this codebase, the sibling path based inspect, install, remove, toggle, health and logs service methods were renamed to scoped upload based replacements. No desktop edit is made now.
+
+## Phase 3b: extension_verify and extension_progress
+
+Status as of 2026-12-11. This is the Phase 3b slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Phase 1a is committed at e9b8492, Phase 1b at 60b6085, Phase 2a at dc69056 and Phase 3a at 460a70b. A SubQ worker implemented Phase 3b in seven Rust files and Muse Ember reviewed and accepted it for writeback and local commit with no fix required.
+
+### Code changes
+
+- `extension_verify` and `extension_progress` are new web dispatch arms in `src-tauri/src/server/dispatch.rs`. Both are bound to the verified subject tenant.
+- `extension_progress` is an or-pattern alias with `extension_progress_set` at `dispatch.rs:95`. Both names reach the same tenant-bound handler, the same strict input validation and return `ProgressSummary`.
+- The bundled frontend already calls `extension_progress`: `src/lib/api.ts:2719` sends the matching nine fields (`extensionId`, `tmdbId`, `type`, `season`, `episode`, `event`, `positionSec`, `durationSec`, `paused`).
+- Verify uses the real scoped resolve path with a tenant-keyed cache. It resolves once per call, runs no package code beyond that resolve path, and the result carries no package secrets.
+- Progress writes playback, history and library rows in the caller tenant only. The copied 95 percent stopped completion rule and the history insert and soft delete rules are preserved.
+- Cross-tenant ids answer not found. A url, header, token or path supplied by the WebView is rejected by `deny_unknown_fields` on the argument wrapper and the input types. A missing proof and the reserved subject answer 401.
+- The seven Rust files are `src-tauri/src/db/scoped.rs`, `src-tauri/src/db/stremio.rs`, `src-tauri/src/domain.rs`, `src-tauri/src/ext/pstream.rs`, `src-tauri/src/ext/service.rs`, `src-tauri/src/server/dispatch.rs` and `src-tauri/src/server/mod.rs`.
+- Same-origin stream route, native playback, `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` are unchanged. No desktop change is needed.
+
+### Gate and verification
+
+Reviewer gate rerun on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 613 passed, 0 failed, 3 ignored, `git diff --check` clean.
+
+Seven new tests in `src-tauri/src/server/mod.rs` cover the missing or reserved subject, WebView supplied url, header, token or path, cross-tenant not found for verify and for both progress names, one real resolve with no leaked package secrets, and tenant writes for both progress names.
+
+This writeback session re-ran `cargo fmt --all -- --check` (exit 0), `cargo clippy --all-targets -- -D warnings` (exit 0), `cargo test` (613 passed, 0 failed, 3 ignored) and `git diff --check` (clean) on the same working tree.
+
+### Header-bearing unverified rows
+
+The reviewer judged a header-bearing row that answers unverified as honest and acceptable under decision 3. Such a row is Unknown, not Dead; it is not cached, and loopback stays off. A direct server-side probe is a possible future enhancement.
+
+### What remains NOT_IMPLEMENTED
+
+`extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `aether_pack_import`, the fork commands and the CloudStream commands still answer the structured `NOT_IMPLEMENTED` error with HTTP 501.
+
+### Honest limits and residuals
+
+- No live browser run, no real front proxy end to end and no real movie played.
+- `extension_progress` was not exercised through the actual bundled frontend.
+- No headerless row proved `alive: true` end to end on the web; the alive probe path rests on pre-existing service tests.
+- Cross-tenant cache isolation and library `last_activity_at` tenant scoping are code inspected only, not directly asserted.
+- Series progress with an episode id is not separately tested.
+- The delegated maintenance tenant progress path preserves the old behavior.

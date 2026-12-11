@@ -29,7 +29,7 @@ pub struct PstreamPlanInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PstreamProgressInput {
     pub extension_id: String,
     pub tmdb_id: i64,

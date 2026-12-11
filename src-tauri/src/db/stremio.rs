@@ -281,6 +281,47 @@ pub fn stremio_progress_set(
     completed_override: Option<bool>,
     addon_id: &str,
 ) -> AppResult<ProgressSummary> {
+    stremio_progress_set_for_tenant(
+        conn,
+        crate::db::scoped::MAINTENANCE_TENANT_ID,
+        ProgressWrite {
+            title_id,
+            episode_id,
+            position_sec,
+            duration_sec,
+            completed: completed_override,
+            source_id: addon_id,
+        },
+    )
+}
+
+/// One player progress write. The tenant is supplied by the caller so the
+/// copied desktop path and the web surface share one checked implementation.
+pub struct ProgressWrite<'a> {
+    pub title_id: i64,
+    pub episode_id: i64,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub completed: Option<bool>,
+    pub source_id: &'a str,
+}
+
+/// The tenant-bound form of [`stremio_progress_set`]. Every playback, history
+/// and library statement names the tenant, so one user's progress can never be
+/// read or written through another tenant's rows.
+pub fn stremio_progress_set_for_tenant(
+    conn: &mut Connection,
+    tenant_id: i64,
+    write: ProgressWrite<'_>,
+) -> AppResult<ProgressSummary> {
+    let ProgressWrite {
+        title_id,
+        episode_id,
+        position_sec,
+        duration_sec,
+        completed: completed_override,
+        source_id: addon_id,
+    } = write;
     if position_sec < 0 || duration_sec < 0 {
         return Err(AppError::validation("Progress values cannot be negative."));
     }
@@ -313,8 +354,9 @@ pub fn stremio_progress_set(
         completed_override.unwrap_or_else(|| is_complete(position_sec, duration_sec, threshold));
     let previous: Option<i64> = conn
         .query_row(
-            "SELECT completed FROM playback_state WHERE title_id = ?1 AND episode_id = ?2",
-            rusqlite::params![title_id, episode_id],
+            "SELECT completed FROM playback_state
+              WHERE tenant_id = ?1 AND title_id = ?2 AND episode_id = ?3",
+            rusqlite::params![tenant_id, title_id, episode_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -322,8 +364,9 @@ pub fn stremio_progress_set(
     let transaction = conn.transaction()?;
     transaction.execute(
         "INSERT INTO playback_state
-            (title_id, episode_id, position_sec, duration_sec, completed, origin, updated_at)
-          VALUES (?1, ?2, ?3, ?4, ?5, 'player', ?6)
+            (tenant_id, title_id, episode_id, position_sec, duration_sec, completed, origin,
+             updated_at)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'player', ?7)
           ON CONFLICT(tenant_id, title_id, episode_id) DO UPDATE SET
             position_sec = excluded.position_sec,
             duration_sec = excluded.duration_sec,
@@ -331,6 +374,7 @@ pub fn stremio_progress_set(
             origin = excluded.origin,
             updated_at = excluded.updated_at",
         rusqlite::params![
+            tenant_id,
             title_id,
             episode_id,
             position_sec,
@@ -342,10 +386,11 @@ pub fn stremio_progress_set(
     if completed && previous != Some(1) {
         transaction.execute(
             "INSERT INTO history
-                (title_id, episode_id, watched_at, position_sec, duration_sec,
+                (tenant_id, title_id, episode_id, watched_at, position_sec, duration_sec,
                  completed, origin, source_id, deleted_at)
-              VALUES (?1, ?2, ?3, ?4, ?5, 1, 'player', ?6, NULL)",
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'player', ?7, NULL)",
             rusqlite::params![
+                tenant_id,
                 title_id,
                 episode_id,
                 now,
@@ -356,26 +401,28 @@ pub fn stremio_progress_set(
         )?;
     } else if !completed && previous == Some(1) {
         transaction.execute(
-            "UPDATE history SET deleted_at = ?3
-              WHERE id = (
+            "UPDATE history SET deleted_at = ?4
+              WHERE tenant_id = ?1 AND id = (
                 SELECT id FROM history
-                WHERE title_id = ?1 AND episode_id = ?2 AND deleted_at IS NULL
+                WHERE tenant_id = ?1 AND title_id = ?2 AND episode_id = ?3
+                  AND deleted_at IS NULL
                 ORDER BY watched_at DESC LIMIT 1
               )",
-            rusqlite::params![title_id, episode_id, now],
+            rusqlite::params![tenant_id, title_id, episode_id, now],
         )?;
     }
     transaction.execute(
-        "UPDATE library SET last_activity_at = ?2 WHERE title_id = ?1",
-        rusqlite::params![title_id, now],
+        "UPDATE library SET last_activity_at = ?3
+         WHERE tenant_id = ?1 AND title_id = ?2",
+        rusqlite::params![tenant_id, title_id, now],
     )?;
     transaction.commit()?;
     conn.query_row(
         "SELECT ps.episode_id, e.season_number, e.episode_number, ps.position_sec,
                 ps.duration_sec, ps.updated_at
           FROM playback_state ps LEFT JOIN episodes e ON e.id = ps.episode_id
-          WHERE ps.title_id = ?1 AND ps.episode_id = ?2",
-        rusqlite::params![title_id, episode_id],
+          WHERE ps.tenant_id = ?1 AND ps.title_id = ?2 AND ps.episode_id = ?3",
+        rusqlite::params![tenant_id, title_id, episode_id],
         |row| {
             let stored: i64 = row.get(0)?;
             let position: i64 = row.get(3)?;

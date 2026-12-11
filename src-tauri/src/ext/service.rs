@@ -97,7 +97,9 @@ fn verify_state(row: &ExtVerifyRow) -> VerifyState {
     }
 }
 
-type VerifyKey = (String, i64, String, i64, i64);
+/// Tenant first: probe answers are shared mutable state, so one tenant must
+/// never read another tenant's cached row.
+type VerifyKey = (i64, String, i64, String, i64, i64);
 
 struct CachedVerify {
     result: ExtVerifyResult,
@@ -460,13 +462,15 @@ impl ExtensionService {
         service
     }
 
-    /// Seed one cached verify answer for a plan test. A real verify run needs
-    /// the loopback proxy, so a test that only needs the plan's format
-    /// decision writes the cache directly instead of enabling
-    /// extension_verify on the web surface.
+    /// Seed one cached verify answer for a plan test. A plan test only needs
+    /// the format decision, not a live upstream probe, so it writes the cache
+    /// directly. This helper is cfg(test) only: it is never compiled into the
+    /// server, and the tenant id keeps the seeded row in the same cache slot
+    /// the plan under test reads.
     #[cfg(test)]
     pub(crate) async fn seed_verify_hint(
         &self,
+        tenant_id: i64,
         extension_id: &str,
         tmdb_id: i64,
         media_type: &str,
@@ -485,6 +489,7 @@ impl ExtensionService {
         };
         self.verify_cache.lock().await.insert(
             (
+                tenant_id,
                 extension_id.to_string(),
                 tmdb_id,
                 media_type.to_string(),
@@ -609,11 +614,15 @@ impl ExtensionService {
                 move |conn| crate::db::scoped::extension_remove_community(conn, scope, &id)
             })
             .await?;
-        // A removed package must never keep serving cached probe results.
+        // A removed package must never keep serving cached probe results. Only
+        // the caller's tenant slot is cleared; another tenant's row with the
+        // same extension id is not this caller's data.
         self.verify_cache
             .lock()
             .await
-            .retain(|(id, _, _, _, _), _| id != &extension_id);
+            .retain(|(tenant, id, _, _, _, _), _| {
+                !(*tenant == scope.tenant_id && id == &extension_id)
+            });
         Ok(())
     }
 
@@ -1375,6 +1384,7 @@ impl ExtensionService {
             let cache = self.verify_cache.lock().await;
             cache
                 .get(&(
+                    scope.tenant_id,
                     extension_id.clone(),
                     tmdb_id,
                     media_type.clone(),
@@ -1636,12 +1646,35 @@ impl ExtensionService {
         proxy: Arc<PstreamProxy>,
         input: ExtVerifyInput,
     ) -> AppResult<ExtVerifyResult> {
+        self.verify_in(proxy, Scope::maintenance(), input).await
+    }
+
+    /// The web-surface verify. The extension row, package storage and logs
+    /// bind the caller's tenant, and the cache key carries that tenant so a
+    /// probe answer is never read across tenants. The page supplies ids only;
+    /// every URL and header comes from the package's own resolve output.
+    pub async fn verify_scoped(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        scope: Scope,
+        input: ExtVerifyInput,
+    ) -> AppResult<ExtVerifyResult> {
+        self.verify_in(proxy, scope, input).await
+    }
+
+    async fn verify_in(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        scope: Scope,
+        input: ExtVerifyInput,
+    ) -> AppResult<ExtVerifyResult> {
         let extension_id = input.extension_id.trim().to_string();
         if extension_id.is_empty() || extension_id.len() > 128 {
             return Err(AppError::validation("That extension id is not valid."));
         }
         let media_type = input.media_type.trim().to_string();
         let key = (
+            scope.tenant_id,
             extension_id.clone(),
             input.tmdb_id,
             media_type.clone(),
@@ -1659,7 +1692,7 @@ impl ExtensionService {
         let id = extension_id.clone();
         self.db
             .run(move |conn| -> AppResult<()> {
-                let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &id)?
+                let row = crate::db::scoped::extension_get(conn, scope, &id)?
                     .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
                 if !row.enabled {
                     return Err(AppError::extension_disabled());
@@ -1680,7 +1713,12 @@ impl ExtensionService {
             })
             .await?;
         let run = self
-            .run(extension_id, "pstream.resolve".to_string(), Some(args))
+            .run_scoped(
+                scope,
+                extension_id,
+                "pstream.resolve".to_string(),
+                Some(args),
+            )
             .await?;
         let targets = run
             .pstreams
@@ -1723,6 +1761,26 @@ impl ExtensionService {
     }
 
     pub async fn progress(&self, input: PstreamProgressInput) -> AppResult<ProgressSummary> {
+        self.progress_in(Scope::maintenance(), input).await
+    }
+
+    /// The web-surface progress write. The extension row and every playback,
+    /// history and library row bind the caller's tenant, so another tenant's
+    /// extension answers not found and nothing lands in a tenant the caller
+    /// cannot see.
+    pub async fn progress_scoped(
+        &self,
+        scope: Scope,
+        input: PstreamProgressInput,
+    ) -> AppResult<ProgressSummary> {
+        self.progress_in(scope, input).await
+    }
+
+    async fn progress_in(
+        &self,
+        scope: Scope,
+        input: PstreamProgressInput,
+    ) -> AppResult<ProgressSummary> {
         let (extension_id, event, season, episode) = validate_progress_input(&input)?;
         let tmdb_id = input.tmdb_id;
         let media_type = input.media_type.trim().to_string();
@@ -1749,11 +1807,11 @@ impl ExtensionService {
             let internal = internal.ok_or_else(|| {
                 AppError::not_found("That title is not in the local catalogue yet.")
             })?;
-            let stored_imdb: Option<String> = None;
-            let _ = stored_imdb;
-            let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
+            // The extension id must belong to the caller's tenant before any
+            // progress is written for it. Another tenant's row answers the
+            // same not found as an unknown id.
+            crate::db::scoped::extension_get(conn, scope, &extension_id)?
                 .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
-            let _ = row;
             let episode_id = if media_type == "series" {
                 crate::db::stremio::episode_row_for(conn, internal, season, episode)?
                     .map(|(id, _)| id)
@@ -1766,14 +1824,17 @@ impl ExtensionService {
             } else {
                 None
             };
-            crate::db::stremio::stremio_progress_set(
+            crate::db::scoped::extension_progress_set(
                 conn,
-                internal,
-                episode_id,
-                position,
-                duration,
-                completed,
-                &extension_id,
+                scope,
+                crate::db::stremio::ProgressWrite {
+                    title_id: internal,
+                    episode_id,
+                    position_sec: position,
+                    duration_sec: duration,
+                    completed,
+                    source_id: &extension_id,
+                },
             )
         })
         .await
@@ -3670,7 +3731,14 @@ globalThis.marquee = {
             format,
         };
         service.verify_cache.lock().await.insert(
-            (extension_id.to_string(), 550, "movie".to_string(), 0, 0),
+            (
+                MAINTENANCE_TENANT_ID,
+                extension_id.to_string(),
+                550,
+                "movie".to_string(),
+                0,
+                0,
+            ),
             CachedVerify {
                 result: ExtVerifyResult {
                     results: vec![row],
@@ -4964,6 +5032,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5001,6 +5070,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5037,6 +5107,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5070,6 +5141,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5105,6 +5177,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5145,6 +5218,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5195,6 +5269,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5242,6 +5317,7 @@ globalThis.marquee = {
         let result = verify_targets(
             &Mutex::new(HashMap::new()),
             (
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.verify".to_string(),
                 550,
                 "movie".to_string(),
@@ -5522,6 +5598,7 @@ globalThis.marquee = {
         };
         let cache = Mutex::new(HashMap::new());
         let key = (
+            MAINTENANCE_TENANT_ID,
             "app.marquee.verify".to_string(),
             550,
             "movie".to_string(),

@@ -858,7 +858,7 @@ pub fn valid_library_status(status: &str) -> bool {
 
 /// Ids only. A page can name a package and a title, never a URL to probe.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExtVerifyInput {
     pub extension_id: String,
     pub tmdb_id: i64,
