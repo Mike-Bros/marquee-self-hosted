@@ -84,11 +84,11 @@ Not verified in this session: a browser click-through against a running server b
 
 ## What remains NOT_IMPLEMENTED
 
-`media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands listed as still 501 below, the Stremio addon commands, the TMDB key commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
+`media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `offer_open`, the media server management commands, the extension commands listed as still 501 below, the Stremio addon commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
 
 `extension_list` and `extension_plan` are implemented (Phase 1a and Phase 2a, see `docs/EXTENSION-PACKS.md`). Phase 3a added the six management commands and Phase 3b added `extension_verify` and `extension_progress`, the latter also accepted as `extension_progress_set`.
 
-Phase 3a (see `docs/EXTENSION-PACKS.md`) implements `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. Phase 3b implements `extension_verify` and `extension_progress`, aliased with `extension_progress_set`, both bound to the verified subject tenant. Phase 4 implements `aether_pack_import`, owner-only, from a validated https URL or the bounded upload route. Still 501: `extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, the fork commands and the CloudStream commands.
+Phase 3a (see `docs/EXTENSION-PACKS.md`) implements `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. Phase 3b implements `extension_verify` and `extension_progress`, aliased with `extension_progress_set`, both bound to the verified subject tenant. Phase 4 implements `aether_pack_import`, owner-only, from a validated https URL or the bounded upload route. The closing slice implements `extension_run` for the safe web ops and the subject-scoped `tmdb_set_key`, `tmdb_test_key` and `tmdb_clear_key` commands (see `docs/EXTENSION-PACKS.md`). Still 501: `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, the fork commands and the CloudStream commands.
 
 ## Boundaries kept
 

@@ -335,3 +335,39 @@ Status as of 2026-12-11. This is the Phase 5 slice of the same plan (`654d0ea3-8
 - Empty and loading states were verified by code only, because built-ins are always seeded and local responses are fast.
 - No `cargo test` was rerun by the reviewer because Rust is unchanged.
 - No push was made; the Phase 5 commit is local only.
+
+## Closing slice: extension_run and subject-scoped TMDB keys
+
+Status as of 2026-12-11. This is the closing slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). Phases 1a to 5 are local commits through fdbec2b, plus the doc dedup cc12bba, which is current HEAD. It closed the last two web gaps the final live proof showed. That proof found a real Aether HLS stream played through the same-origin route with `currentTime` advancing and `readyState` 4, but the product Play button was blocked by `extension_run` 501, and web settings could not save a TMDB key because `tmdb_set_key` was 501. The GoT and caption requests answered upstream 502, which is not a product defect. Muse Ember reviewed the slice independently and accepted it for writeback and local commit with no blocker.
+
+The code slice is ten modified tracked files with 906 insertions and 67 deletions: `src-tauri/src/ext/pstream.rs`, `src-tauri/src/ext/service.rs`, `src-tauri/src/security/keyring.rs`, `src-tauri/src/server/dispatch.rs`, `src-tauri/src/server/mod.rs`, `src-tauri/src/state.rs`, `src-tauri/src/tmdb/client.rs`, `src-tauri/src/tmdb/service.rs`, `src/lib/components/ExtensionsPage.svelte` and `src/lib/components/PstreamStreams.svelte`. This writeback session changed no code.
+
+### Code changes
+
+- `extension_run` is a new web dispatch arm in `src-tauri/src/server/dispatch.rs`, with tenant scope taken from the verified proxy identity. Its strict argument shape is `extensionId`, `op` and an optional `args` object, and the argument keys are checked per op, so a URL, header map, token or filesystem path is refused before package code runs.
+- The accepted ops are `pstream.resolve`, `catalog.list`, `catalog.search`, `metadata.get` and `availability.list`. `pstream.embed`, `stream.resolve` and `health.check` are refused with typed reasons that name `extension_plan` and `extension_health`.
+- `pstream.resolve` is sanitised for the browser by `run_scoped_web` and `sanitize_web_run` in `src-tauri/src/ext/service.rs`. A header-bearing source row is registered on the authenticated same-origin `/extension-stream` route, and the row URL becomes that route path while the upstream URL and headers stay in Rust. A headerless row carries no URL. Caption URLs are cleared while counts and labels stay. Embed URLs become `source-link-{index}` placeholders while `embedResolvers` stay.
+- `tmdb_set_key`, `tmdb_test_key` and `tmdb_clear_key` are new web dispatch arms. Each key is validated with `Credential::from_key`, and only the secret is stored, in the subject-namespaced `tmdb:subject:{subject}` encrypted store entry under `APP_SECRET_KEY`. The answers carry only `keyPresent`, `keyKind` and `demoMode`. The value is never returned, logged or written to a repo file.
+- A caller with no own key falls back to the deployment default when that default was set at startup. A malformed stored own key yields demo mode rather than borrowing the default. A clear removes only the caller's entry and cannot delete the deployment default.
+- All catalog commands (`catalog_home`, `catalog_search`, `catalog_browse`, `calendar`, `title_detail`, `season_detail`), plus `app_info` and `bootstrap`, use `tmdb_for(subject)` so a caller's own key is the one read.
+- `ExtensionsPage.svelte` enables Test catalog on web again and drops the 501 note. `PstreamStreams.svelte` names the authenticated server route in the picker footer on web. The desktop Tauri path is unchanged.
+- Still 501 and unchanged: `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `fork_registry_preview`, `fork_registry_import`, `cloudstream_preview` and `cloudstream_import`.
+
+### Gate and reviewer verdict
+
+Muse Ember re-ran the gates independently on the final tree: `cargo fmt --all -- --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 628 passed, 0 failed, 3 ignored, `pnpm check` 0 errors and 0 warnings, `pnpm build` exit 0 with only the pre-existing chunk-size warning, and `git diff --check` clean. The reviewer restored `dist` and deleted the three new hashed assets. The verdict was accept for writeback and local commit with no blocker, after reading the full diff and comparing it against the read-only Marquee Desktop implementation.
+
+The new tests cover a missing or reserved subject, a smuggled url, header, token or path, a cross-tenant extension id, Aether row sanitisation with another tenant answering 404 on the entry, the builtin catalog, subject-scoped set and clear with no value returned, cross-subject and cross-tenant key isolation, smuggled fields, and encrypted namespaced storage.
+
+### Honest limits and residuals
+
+No real playback proof and no live TMDB call were run by the reviewer. The TMDB live smoke test stays ignored, and the gate runs used dummy credentials and a mock upstream. No real movie is claimed to have played.
+
+1. Background season-episode refresh inside `extension_plan` uses only the deployment credential through `read_tmdb_key` at `ext/service.rs` lines 2129 to 2134, so a subject with only their own key and no deployment default misses that background episode cache. Playback itself is unaffected because numbers come from plan input and `season_detail` uses `tmdb_for(subject)`. Precise later fix: thread the verified subject or a ready `TmdbService` view through `plan_scoped` and `plan_in` into `ensure_season_episodes`.
+2. `SettingsPage.svelte` line 304 always says "Key cleared. Using the demo catalogue." even when a deployment default exists. State stays correct, only the copy is wrong. A conditional on `result.demoMode` fixes it later.
+3. Proxy entries have no eviction: resolve-time registration in `sanitize_web_run` and the pre-existing plan path both insert into `PstreamProxy.entries`, which is never pruned. Authenticated tenants only; TTL or eviction is a later hardening item.
+4. One header-bearing row with an invalid or over-2048-character URL fails the whole `pstream.resolve` answer rather than dropping that row. Such a row was never playable; the picker isolates failures per package.
+5. The `PstreamStreams` Open link button is honestly disabled on web with a tooltip because `extension_open` stays 501, but the summary copy at lines 877 to 879 still says source links open in the browser. Cosmetic.
+6. Pre-existing and unchanged: `extension_plan` returns a direct upstream URL for headerless web-decoder rows by design and `prepare_plan` rewrites only native-decoder variants. No headers or secrets are in that path; it was accepted with earlier phases and is flagged here for accuracy only.
+
+No push was made. Remote main remains at aca70bd, and this closing slice is a local commit only.

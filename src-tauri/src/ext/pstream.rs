@@ -182,7 +182,7 @@ pub fn tmdb_kind_for(media_type: &str) -> &'static str {
 
 /// The manifest id rule, reused here: a plan may only name an installed
 /// package by its ordinary id. No scheme, slash, whitespace or control byte.
-fn valid_extension_id(id: &str) -> bool {
+pub(crate) fn valid_extension_id(id: &str) -> bool {
     id.len() >= 3
         && id.len() <= 128
         && id.contains('.')

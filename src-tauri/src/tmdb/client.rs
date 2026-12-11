@@ -22,7 +22,7 @@ pub struct TmdbClient {
     http: Client,
     base_url: Url,
     credential: Arc<RwLock<Option<Credential>>>,
-    rate: RateLimiter,
+    rate: Arc<RateLimiter>,
 }
 
 impl TmdbClient {
@@ -41,8 +41,24 @@ impl TmdbClient {
             base_url: Url::parse(TMDB_BASE_URL)
                 .map_err(|_| AppError::internal("The TMDB base URL is invalid."))?,
             credential: Arc::new(RwLock::new(None)),
-            rate: RateLimiter::new(),
+            rate: Arc::new(RateLimiter::new()),
         })
+    }
+
+    /// A view of this client with another credential. It shares the HTTP
+    /// client and the rate limiter, so a per-caller key does not multiply
+    /// upstream limits or connections.
+    pub fn with_credential(&self, credential: Option<Credential>) -> Self {
+        Self {
+            http: self.http.clone(),
+            base_url: self.base_url.clone(),
+            credential: Arc::new(RwLock::new(credential)),
+            rate: Arc::clone(&self.rate),
+        }
+    }
+
+    pub fn credential(&self) -> Option<Credential> {
+        self.credential.read().ok().and_then(|guard| guard.clone())
     }
 
     pub fn set_credential(&self, credential: Credential) {

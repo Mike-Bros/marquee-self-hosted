@@ -24,12 +24,16 @@ use crate::domain::{
     HomePayload, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, MediaServerSummary,
     ProgressSetInput, ProgressSummary, ProviderDto, SearchInput, SearchPage, SeasonDetailDto,
     SeasonDetailInput, Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary,
+    TmdbKeyResult, TmdbTestResult,
 };
 use crate::error::{AppError, AppResult};
 use crate::ext::install::ExtensionInspect;
-use crate::ext::pstream::{PstreamPlanInput, PstreamProgressInput};
-use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry};
+use crate::ext::pstream::{valid_extension_id, PstreamPlanInput, PstreamProgressInput};
+use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry, ExtensionRunResult};
 use crate::player::PlaybackPlan;
+use crate::security::keyring::{
+    delete_tmdb_key_for_subject, write_tmdb_key_for_subject, Credential,
+};
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
 
@@ -61,10 +65,13 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         .run(move |conn| scoped::resolve_or_claim(conn, &subject_for_scope))
         .await?;
     match request.command.as_str() {
-        "app_info" => to_value(app_info(state)),
-        "bootstrap" => to_value(bootstrap(state, scope).await?),
+        "app_info" => to_value(app_info(state, &subject)),
+        "bootstrap" => to_value(bootstrap(state, scope, &subject).await?),
         "settings_get" => to_value(settings_get(state, scope).await?),
         "settings_update" => to_value(settings_update(state, scope, &args).await?),
+        "tmdb_set_key" => to_value(tmdb_set_key(&subject, &args).await?),
+        "tmdb_test_key" => to_value(tmdb_test_key(state, &subject, &args).await?),
+        "tmdb_clear_key" => to_value(tmdb_clear_key(state, &subject, &args).await?),
         "library_list" => to_value(library_list(state, scope, &args).await?),
         "library_upsert" => to_value(library_upsert(state, scope, &args).await?),
         "library_remove" => to_value(library_remove(state, scope, &args).await?),
@@ -72,17 +79,18 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "progress_set" => to_value(progress_set(state, scope, &args).await?),
         "history_list" => to_value(history_list(state, scope, &args).await?),
         "history_clear" => to_value(history_clear(state, scope).await?),
-        "catalog_home" => to_value(catalog_home(state, scope).await?),
-        "catalog_search" => to_value(catalog_search(state, scope, &args).await?),
-        "catalog_browse" => to_value(catalog_browse(state, scope, &args).await?),
-        "calendar" => to_value(calendar(state, scope, &args).await?),
+        "catalog_home" => to_value(catalog_home(state, scope, &subject).await?),
+        "catalog_search" => to_value(catalog_search(state, scope, &subject, &args).await?),
+        "catalog_browse" => to_value(catalog_browse(state, scope, &subject, &args).await?),
+        "calendar" => to_value(calendar(state, scope, &subject, &args).await?),
         "providers_list" => to_value(providers_list(state, scope).await?),
-        "title_detail" => to_value(title_detail(state, scope, &args).await?),
-        "season_detail" => to_value(season_detail(state, scope, &args).await?),
+        "title_detail" => to_value(title_detail(state, scope, &subject, &args).await?),
+        "season_detail" => to_value(season_detail(state, scope, &subject, &args).await?),
         "player_source" => to_value(player_source(state, scope, &subject, &args).await?),
         "player_native_close" => to_value(player_native_close(state, &subject, &args).await?),
         "extension_list" => to_value(extension_list(state, scope).await?),
         "extension_plan" => to_value(extension_plan(state, scope, &subject, &args).await?),
+        "extension_run" => to_value(extension_run(state, scope, &args).await?),
         "extension_inspect" => to_value(extension_inspect(state, scope, &subject, &args).await?),
         "extension_install" => to_value(extension_install(state, scope, &subject, &args).await?),
         "extension_remove" => to_value(extension_remove(state, scope, &args).await?),
@@ -122,15 +130,15 @@ where
     }
 }
 
-fn app_info(state: &AppState) -> AppInfo {
+fn app_info(state: &AppState, subject: &str) -> AppInfo {
     AppInfo {
         name: "Marquee Self-Hosted",
         version: state.version,
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        demo: state.demo_mode(),
+        demo: !state.tmdb_key_present(subject),
         schema_version: state.db.schema_version(),
-        tmdb_key_present: state.tmdb.has_key(),
+        tmdb_key_present: state.tmdb_key_present(subject),
     }
 }
 
@@ -144,7 +152,7 @@ async fn list_summaries(state: &AppState, scope: Scope) -> AppResult<Vec<MediaSe
         .map_err(|_| AppError::internal("The media server list worker stopped unexpectedly."))
 }
 
-async fn bootstrap(state: &AppState, scope: Scope) -> AppResult<Bootstrap> {
+async fn bootstrap(state: &AppState, scope: Scope, subject: &str) -> AppResult<Bootstrap> {
     let settings = state
         .db
         .run(move |conn| scoped::settings_get(conn, scope))
@@ -155,22 +163,23 @@ async fn bootstrap(state: &AppState, scope: Scope) -> AppResult<Bootstrap> {
         .run(move |conn| catalog::providers_list(conn, &subscribed))
         .await?;
     let media_servers = list_summaries(state, scope).await?;
+    let tmdb_key_present = state.tmdb_key_present(subject);
 
     Ok(Bootstrap {
         app_version: state.version.to_string(),
         schema_version: state.db.schema_version(),
-        demo_mode: state.demo_mode(),
+        demo_mode: !tmdb_key_present,
         region: settings.region.clone(),
         language: settings.language.clone(),
         theme: settings.theme.clone(),
         onboarding_complete: settings.onboarding_complete,
         sources: SourceState {
-            tmdb_enabled: state.tmdb.has_key(),
+            tmdb_enabled: tmdb_key_present,
             subscribed_providers: settings.subscribed_providers.clone(),
             local_servers: settings.local_servers.clone(),
         },
-        tmdb_key_present: state.tmdb.has_key(),
-        tmdb_key_kind: state.key_kind().as_str().to_string(),
+        tmdb_key_present,
+        tmdb_key_kind: state.tmdb_key_kind(subject).as_str().to_string(),
         settings,
         providers,
         media_servers,
@@ -201,6 +210,79 @@ async fn settings_update(state: &AppState, scope: Scope, args: &Value) -> AppRes
             Ok(current)
         })
         .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmdbSetKeyArgs {
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmdbTestKeyArgs {
+    #[serde(default)]
+    key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmdbClearKeyArgs {}
+
+/// Save the caller's own TMDB key in the encrypted server store. The value is
+/// validated and written, and is never echoed, logged or placed in a response.
+/// The caller's subject names the store entry, so no other subject reads it.
+async fn tmdb_set_key(subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
+    let input: TmdbSetKeyArgs = strict_input(args)?;
+    let credential = Credential::from_key(&input.key)?;
+    let kind = credential.kind();
+    let secret = credential.secret().to_string();
+    let owner = subject.to_string();
+    tokio::task::spawn_blocking(move || write_tmdb_key_for_subject(&owner, &secret))
+        .await
+        .map_err(|_| AppError::keyring_unavailable())??;
+    Ok(TmdbKeyResult {
+        key_present: true,
+        key_kind: kind.as_str().to_string(),
+        demo_mode: false,
+    })
+}
+
+/// Test a key that was typed into the page, or the caller's stored key when
+/// none is given. A typed key lives only in this call's client view and is
+/// never written to the store.
+async fn tmdb_test_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbTestResult> {
+    let input: TmdbTestKeyArgs = strict_input(args)?;
+    let provided = input.key.filter(|value| !value.trim().is_empty());
+    let tmdb = state.tmdb_for(subject)?;
+    let tmdb = match provided.as_deref() {
+        Some(value) => tmdb.with_credential(Some(Credential::from_key(value)?)),
+        None => tmdb,
+    };
+    let kind = tmdb.key_kind();
+    let checked = tmdb.test_key(None).await?;
+    Ok(TmdbTestResult {
+        ok: true,
+        key_kind: kind.as_str().to_string(),
+        message: "TMDB accepted the key.".to_string(),
+        checked_at: checked.fetched_at,
+    })
+}
+
+/// Clear only the caller's own stored key. A deployment default, when one is
+/// configured, is service configuration and is not the caller's to delete.
+async fn tmdb_clear_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
+    let _: TmdbClearKeyArgs = strict_input(args)?;
+    let owner = subject.to_string();
+    tokio::task::spawn_blocking(move || delete_tmdb_key_for_subject(&owner))
+        .await
+        .map_err(|_| AppError::keyring_unavailable())??;
+    let tmdb = state.tmdb_for(subject)?;
+    Ok(TmdbKeyResult {
+        key_present: tmdb.has_key(),
+        key_kind: tmdb.key_kind().as_str().to_string(),
+        demo_mode: !tmdb.has_key(),
+    })
 }
 
 async fn library_list(
@@ -339,8 +421,9 @@ struct PendingSection {
     stale: bool,
 }
 
-async fn catalog_home(state: &AppState, scope: Scope) -> AppResult<HomePayload> {
-    if !state.tmdb.has_key() {
+async fn catalog_home(state: &AppState, scope: Scope, subject: &str) -> AppResult<HomePayload> {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -349,14 +432,10 @@ async fn catalog_home(state: &AppState, scope: Scope) -> AppResult<HomePayload> 
         .run(move |conn| scoped::settings_get(conn, scope))
         .await?;
     let (today, week, movies, series) = tokio::join!(
-        state.tmdb.trending("all", "day", 1, &settings.language),
-        state.tmdb.trending("all", "week", 1, &settings.language),
-        state
-            .tmdb
-            .discover("movie", 1, &settings.language, "popularity.desc"),
-        state
-            .tmdb
-            .discover("tv", 1, &settings.language, "popularity.desc"),
+        tmdb.trending("all", "day", 1, &settings.language),
+        tmdb.trending("all", "week", 1, &settings.language),
+        tmdb.discover("movie", 1, &settings.language, "popularity.desc"),
+        tmdb.discover("tv", 1, &settings.language, "popularity.desc"),
     );
 
     let mut pending = Vec::new();
@@ -466,7 +545,12 @@ async fn catalog_home(state: &AppState, scope: Scope) -> AppResult<HomePayload> 
     })
 }
 
-async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResult<SearchPage> {
+async fn catalog_search(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<SearchPage> {
     let input: SearchInput = required_input(args, "input")?;
     let query = input.query.trim().to_string();
     let page = input.page.unwrap_or(1).clamp(1, 500);
@@ -489,7 +573,8 @@ async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResu
             "Search queries are limited to 200 characters.",
         ));
     }
-    if !state.tmdb.has_key() {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -510,7 +595,7 @@ async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResu
         .await?;
     let local = filter_kind(local, kind.as_deref());
 
-    let remote = match state.tmdb.search(&query, page, &settings.language).await {
+    let remote = match tmdb.search(&query, page, &settings.language).await {
         Ok(fetched) => fetched,
         Err(error) => {
             if local.is_empty() {
@@ -575,9 +660,15 @@ async fn catalog_search(state: &AppState, scope: Scope, args: &Value) -> AppResu
     })
 }
 
-async fn catalog_browse(state: &AppState, scope: Scope, args: &Value) -> AppResult<BrowsePage> {
+async fn catalog_browse(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<BrowsePage> {
     let input: BrowseInput = required_input(args, "input")?;
-    if !state.tmdb.has_key() {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -595,8 +686,7 @@ async fn catalog_browse(state: &AppState, scope: Scope, args: &Value) -> AppResu
         .await?;
     request.provider_id = provider;
 
-    let fetched = state
-        .tmdb
+    let fetched = tmdb
         .discover_filtered(
             &request.media_type,
             request.page,
@@ -660,9 +750,15 @@ async fn providers_list(state: &AppState, scope: Scope) -> AppResult<Vec<Provide
         .await
 }
 
-async fn calendar(state: &AppState, scope: Scope, args: &Value) -> AppResult<CalendarPayload> {
+async fn calendar(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<CalendarPayload> {
     let input: CalendarInput = required_input(args, "input")?;
-    if !state.tmdb.has_key() {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -688,7 +784,7 @@ async fn calendar(state: &AppState, scope: Scope, args: &Value) -> AppResult<Cal
     let mut stale = false;
     let mut first_error: Option<AppError> = None;
     for (title_id, tmdb_id) in refs {
-        match state.tmdb.air_dates(tmdb_id, &settings.language).await {
+        match tmdb.air_dates(tmdb_id, &settings.language).await {
             Ok(value) => {
                 stale |= value.stale;
                 fetched.push((title_id, value.value));
@@ -752,9 +848,15 @@ async fn calendar(state: &AppState, scope: Scope, args: &Value) -> AppResult<Cal
     })
 }
 
-async fn title_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult<TitleDetail> {
+async fn title_detail(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<TitleDetail> {
     let input: TitleDetailInput = required_input(args, "input")?;
-    if !state.tmdb.has_key() {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -788,8 +890,7 @@ async fn title_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult
         ));
     };
 
-    match state
-        .tmdb
+    match tmdb
         .detail(&tmdb_kind, tmdb_id, &settings.language, &settings.region)
         .await
     {
@@ -833,12 +934,18 @@ async fn title_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult
     }
 }
 
-async fn season_detail(state: &AppState, scope: Scope, args: &Value) -> AppResult<SeasonDetailDto> {
+async fn season_detail(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<SeasonDetailDto> {
     let input: SeasonDetailInput = required_input(args, "input")?;
     if input.season < 0 {
         return Err(AppError::validation("Season numbers cannot be negative."));
     }
-    if !state.tmdb.has_key() {
+    let tmdb = state.tmdb_for(subject)?;
+    if !tmdb.has_key() {
         return Err(AppError::no_tmdb_key());
     }
 
@@ -864,11 +971,7 @@ async fn season_detail(state: &AppState, scope: Scope, args: &Value) -> AppResul
         return Err(AppError::validation("Only series have seasons."));
     }
 
-    match state
-        .tmdb
-        .season(tmdb_id, input.season, &settings.language)
-        .await
-    {
+    match tmdb.season(tmdb_id, input.season, &settings.language).await {
         Ok(fetched) => {
             let stale = fetched.stale;
             let season = fetched.value;
@@ -964,6 +1067,34 @@ async fn extension_plan(
     Ok(plan)
 }
 
+/// Run one extension operation for the caller. The body names an installed
+/// extension, one op and op arguments made of ids, indices and text only. The
+/// tenant comes from the verified subject, and the service reduces the answer
+/// so no upstream URL, header or token reaches the browser.
+async fn extension_run(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<ExtensionRunResult> {
+    let input: ExtensionRunArgs = strict_input(args)?;
+    let extension_id = input.extension_id.trim().to_string();
+    if !valid_extension_id(&extension_id) {
+        return Err(AppError::validation("That extension id is not valid."));
+    }
+    let op = input.op.trim().to_string();
+    let run_args = validate_run_args(&op, input.args)?;
+    state
+        .extensions
+        .run_scoped_web(
+            std::sync::Arc::clone(&state.pstream_proxy),
+            scope,
+            extension_id,
+            op,
+            run_args,
+        )
+        .await
+}
+
 /// Strict argument shapes for the extension management commands. Unknown
 /// fields are refused, so a browser cannot smuggle a local path, a tenant id or
 /// a trust level into a request.
@@ -1018,6 +1149,68 @@ struct ExtensionVerifyArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExtensionProgressArgs {
     input: PstreamProgressInput,
+}
+
+/// One extension run from the page: the package id, the closed op name and an
+/// optional argument object. The argument object is checked per op below.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionRunArgs {
+    extension_id: String,
+    op: String,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+/// The ops the web surface accepts and the only argument keys each may carry.
+/// A URL, header map, token or local path has no place in any of them, so an
+/// unknown key is refused before package code runs. The ops that return a
+/// stream URL or take an embed URL from the page are left to `extension_plan`,
+/// which resolves them server side.
+fn validate_run_args(op: &str, args: Option<Value>) -> AppResult<Option<Value>> {
+    let Some(args) = args.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Value::Object(map) = args else {
+        return Err(AppError::validation(
+            "Extension arguments must be a JSON object.",
+        ));
+    };
+    let allowed: &[&str] = match op {
+        "pstream.resolve" => &["tmdbId", "type", "season", "episode", "imdbId"],
+        "catalog.list" => &[],
+        "catalog.search" => &["query"],
+        "metadata.get" | "availability.list" => &["id"],
+        // The service refuses these with a typed reason.
+        "pstream.embed" | "stream.resolve" | "health.check" => return Ok(Some(Value::Object(map))),
+        // The service refuses an unknown op.
+        _ => return Ok(Some(Value::Object(map))),
+    };
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(AppError::validation(format!(
+            "The extension arguments cannot carry {key}."
+        )));
+    }
+    if matches!(op, "metadata.get" | "availability.list") {
+        if let Some(id) = map.get("id").and_then(Value::as_str) {
+            reject_web_url_or_path(id)?;
+        }
+    }
+    Ok(Some(Value::Object(map)))
+}
+
+/// A catalogue id is an opaque package id, never a URL or a filesystem path.
+/// Boundary ids such as `tmdb:movie:550` keep their colons.
+fn reject_web_url_or_path(raw: &str) -> AppResult<()> {
+    let text = raw.trim();
+    let bytes = text.as_bytes();
+    let windows_drive = bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    if text.contains("://") || text.starts_with('/') || text.starts_with("\\\\") || windows_drive {
+        return Err(AppError::validation(
+            "That id cannot be a URL or a local path.",
+        ));
+    }
+    Ok(())
 }
 
 /// A pack URL import takes one https URL. Uploaded packs arrive on the bounded

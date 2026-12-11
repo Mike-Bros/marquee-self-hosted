@@ -1763,6 +1763,21 @@ mod tests {
   }]
 }"#;
 
+    /// A test-only Aether-format pack whose one row carries a stored referer,
+    /// two captions and one embed link. A browser-facing run must keep the row,
+    /// caption and embed counts but none of their URLs or headers.
+    const AETHER_RUN_TEST_PACK: &str = r#"{
+  "version": "1.0.0",
+  "sources": [{
+    "id": "app.marquee.aether-run-test",
+    "name": "Aether Run Test",
+    "version": "1.0.0",
+    "hosts": ["https://media.example.com"],
+    "kinds": ["hls"],
+    "code": "globalThis.marquee = { \"pstream.resolve\": function () { return { streams: [{ url: \"https://media.example.com/master.m3u8\", kind: \"hls\", headers: { referer: \"https://media.example.com/REFERER_SENTINEL\" }, captions: [{ url: \"https://media.example.com/en.vtt\", lang: \"en\", label: \"English\" }, { url: \"https://media.example.com/es.vtt\", lang: \"es\", label: \"Spanish\" }], sourceLabel: \"1080p\" }], embeds: [\"https://embed.example.com/watch/RUN_EMBED_SENTINEL\"], embedResolvers: [\"app.marquee.aether-run-test\"] }; } };"
+  }]
+}"#;
+
     fn seed_tmdb_movie(server: &TestServer, tmdb_id: i64) {
         server
             .app
@@ -1868,11 +1883,217 @@ mod tests {
         )
     }
 
+    static SECRET_STORE: std::sync::Once = std::sync::Once::new();
+
+    /// Point the encrypted store at a temp file once per test process. Another
+    /// test module may have done this already; init keeps the first path.
+    fn ensure_secret_store() {
+        SECRET_STORE.call_once(|| {
+            let dir =
+                std::env::temp_dir().join(format!("marquee-server-tests-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            crate::security::keyring::init_secret_store_path(dir.join("marquee-secret-store.json"));
+        });
+    }
+
+    /// The key tests share one encrypted store file, so they run one at a
+    /// time and delete their own subject entries on the way out.
+    static TMDB_KEY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct SubjectKeyCleanup(Vec<&'static str>);
+
+    impl Drop for SubjectKeyCleanup {
+        fn drop(&mut self) {
+            for subject in &self.0 {
+                let _ = crate::security::keyring::delete_tmdb_key_for_subject(subject);
+            }
+        }
+    }
+
+    fn tmdb_command(command: &str, args: &str) -> String {
+        format!(r#"{{"command":"{command}","args":{args}}}"#)
+    }
+
     #[tokio::test]
-    async fn extension_run_open_fork_and_cloudstream_commands_stay_not_implemented() {
+    async fn tmdb_key_set_and_clear_are_subject_scoped_and_never_return_the_value() {
+        ensure_secret_store();
+        let _guard = TMDB_KEY_LOCK.lock().await;
+        let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-key"]);
+        let server = build_test_server("tmdb-key-round-trip");
+        let _alice = claim_tenant(&server, "alice-tmdb-key");
+        const DUMMY: &str = "0123456789abcdef0123456789abcdef";
+
+        let (status, set) = invoke_json(
+            &server,
+            "alice-tmdb-key",
+            &tmdb_command("tmdb_set_key", &format!(r#"{{"key":"{DUMMY}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {set}");
+        assert_eq!(set["keyPresent"], serde_json::json!(true));
+        assert_eq!(set["keyKind"], serde_json::json!("api_key"));
+        assert_eq!(set["demoMode"], serde_json::json!(false));
+        assert!(!set.to_string().contains(DUMMY), "the key came back: {set}");
+
+        // The entry is the caller's own and the bootstrap reports it without
+        // ever carrying the value.
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-key")
+                .expect("stored key"),
+            Some(DUMMY.to_string())
+        );
+        let (status, boot) = invoke_json(
+            &server,
+            "alice-tmdb-key",
+            r#"{"command":"bootstrap","args":{}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(true));
+        assert_eq!(boot["tmdbKeyKind"], serde_json::json!("api_key"));
+        assert!(!boot.to_string().contains(DUMMY));
+
+        // A malformed typed key is a validation answer with no value, and it
+        // never reaches the network.
+        let (status, test) = invoke_json(
+            &server,
+            "alice-tmdb-key",
+            &tmdb_command("tmdb_test_key", r#"{"key":"short"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {test}");
+        assert_eq!(test["code"], serde_json::json!("VALIDATION"));
+
+        // Clearing removes only the caller's entry.
+        let (status, clear) = invoke_json(
+            &server,
+            "alice-tmdb-key",
+            &tmdb_command("tmdb_clear_key", "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {clear}");
+        assert_eq!(clear["keyPresent"], serde_json::json!(false));
+        assert_eq!(clear["keyKind"], serde_json::json!("none"));
+        assert_eq!(clear["demoMode"], serde_json::json!(true));
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-key").expect("read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn tmdb_key_is_isolated_between_subjects_and_tenants() {
+        ensure_secret_store();
+        let _guard = TMDB_KEY_LOCK.lock().await;
+        let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-iso", "bob-tmdb-iso"]);
+        let server = build_test_server("tmdb-key-isolation");
+        let alice = claim_tenant(&server, "alice-tmdb-iso");
+        let bob = claim_tenant(&server, "bob-tmdb-iso");
+        assert_ne!(alice, bob);
+        const DUMMY: &str = "0123456789abcdef0123456789abcdef";
+
+        let (status, _) = invoke_json(
+            &server,
+            "alice-tmdb-iso",
+            &tmdb_command("tmdb_set_key", &format!(r#"{{"key":"{DUMMY}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Bob, in another tenant, sees no key, and his clear cannot touch hers.
+        let (_, boot) = invoke_json(
+            &server,
+            "bob-tmdb-iso",
+            r#"{"command":"bootstrap","args":{}}"#,
+        )
+        .await;
+        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(false));
+        let (status, clear) = invoke_json(
+            &server,
+            "bob-tmdb-iso",
+            &tmdb_command("tmdb_clear_key", "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {clear}");
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-iso")
+                .expect("alice key"),
+            Some(DUMMY.to_string())
+        );
+        let (_, boot) = invoke_json(
+            &server,
+            "alice-tmdb-iso",
+            r#"{"command":"bootstrap","args":{}}"#,
+        )
+        .await;
+        assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(true));
+        assert!(!boot.to_string().contains(DUMMY));
+    }
+
+    #[tokio::test]
+    async fn tmdb_key_commands_reject_smuggled_fields_and_reserved_subjects() {
+        ensure_secret_store();
+        let _guard = TMDB_KEY_LOCK.lock().await;
+        let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-args"]);
+        let server = build_test_server("tmdb-key-args");
+        let _alice = claim_tenant(&server, "alice-tmdb-args");
+        const DUMMY: &str = "0123456789abcdef0123456789abcdef";
+
+        let payloads = [
+            tmdb_command(
+                "tmdb_set_key",
+                &format!(r#"{{"key":"{DUMMY}","path":"C:\\media\\key.txt"}}"#),
+            ),
+            tmdb_command(
+                "tmdb_set_key",
+                &format!(r#"{{"key":"{DUMMY}","tenantId":2}}"#),
+            ),
+            tmdb_command(
+                "tmdb_set_key",
+                &format!(r#"{{"key":"{DUMMY}","url":"https://evil.example/"}}"#),
+            ),
+            tmdb_command(
+                "tmdb_test_key",
+                r#"{"key":"short","path":"C:\\media\\key.txt"}"#,
+            ),
+            tmdb_command("tmdb_clear_key", r#"{"tenantId":2}"#),
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice-tmdb-args", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be rejected: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+            assert!(!value.to_string().contains(DUMMY));
+        }
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-args").expect("read"),
+            None,
+            "a refused payload must write nothing"
+        );
+
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(
+                &server,
+                subject,
+                &tmdb_command("tmdb_set_key", &format!(r#"{{"key":"{DUMMY}"}}"#)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_open_fork_and_cloudstream_commands_stay_not_implemented() {
         let server = build_test_server("extension-501");
         for command in [
-            "extension_run",
             "extension_open",
             "browser_check_probe",
             "browser_check_open",
@@ -2423,6 +2644,203 @@ mod tests {
                 "the browser plan leaked {forbidden}: {text}"
             );
         }
+    }
+
+    fn extension_run_payload(extension_id: &str, op: &str, args: &str) -> String {
+        format!(
+            r#"{{"command":"extension_run","args":{{"extensionId":"{extension_id}","op":"{op}","args":{args}}}}}"#
+        )
+    }
+
+    fn pstream_run_payload(extension_id: &str) -> String {
+        extension_run_payload(
+            extension_id,
+            "pstream.resolve",
+            r#"{"tmdbId":550,"type":"movie"}"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn extension_run_refuses_a_missing_or_reserved_subject() {
+        let server = build_test_server("extension-run-subject");
+        let payload = pstream_run_payload("app.marquee.aether-run-test");
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(payload.clone()))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a run without front proxy proof must be refused"
+        );
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_run_rejects_a_url_header_token_or_path_from_the_webview() {
+        let server = build_test_server("extension-run-forbidden");
+        let _alice = claim_tenant(&server, "alice");
+        let with_extra = |extra: &str| {
+            extension_run_payload(
+                "app.marquee.aether-run-test",
+                "pstream.resolve",
+                &format!(r#"{{"tmdbId":550,"type":"movie"{extra}}}"#),
+            )
+        };
+        let payloads = [
+            with_extra(r#","url":"https://evil.example/film.mp4""#),
+            with_extra(r#","headers":{"referer":"https://evil.example/"}"#),
+            with_extra(r#","token":"secret-token""#),
+            with_extra(r#","path":"C:\\media\\film.mp4""#),
+            // A URL or path cannot stand in for the extension id either.
+            extension_run_payload(
+                "https://evil.example/film",
+                "pstream.resolve",
+                r#"{"tmdbId":550,"type":"movie"}"#,
+            ),
+            extension_run_payload(
+                "../../extensions/evil",
+                "pstream.resolve",
+                r#"{"tmdbId":550,"type":"movie"}"#,
+            ),
+            // Extra top-level arguments are refused too.
+            r#"{"command":"extension_run","args":{"extensionId":"app.marquee.aether-run-test","op":"pstream.resolve","args":{"tmdbId":550,"type":"movie"},"url":"https://evil.example/"}}"#.to_string(),
+            // The ops that take or return an upstream URL belong to
+            // extension_plan, and an unknown op is not part of the API.
+            extension_run_payload(
+                "app.marquee.aether-run-test",
+                "pstream.embed",
+                r#"{"tmdbId":550,"type":"movie","url":"https://evil.example/film"}"#,
+            ),
+            extension_run_payload(
+                "app.marquee.aether-run-test",
+                "stream.resolve",
+                r#"{"id":"tmdb:movie:550"}"#,
+            ),
+            extension_run_payload("app.marquee.aether-run-test", "not.an.op", "{}"),
+        ];
+        for payload in payloads {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be rejected: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_run_answers_not_found_for_a_cross_tenant_extension_id() {
+        let server = build_test_server("extension-run-scope");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        seed_tmdb_movie(&server, 550);
+        let id = seed_aether_pack(&server, alice, AETHER_RUN_TEST_PACK);
+        let payload = pstream_run_payload(&id);
+
+        let (status, value) = invoke_json(&server, "bob", &payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // The same row is usable by its own tenant, so not found is tenancy,
+        // not a broken seed.
+        let (status, run) = invoke_json(&server, "alice", &payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {run}");
+    }
+
+    #[tokio::test]
+    async fn extension_run_from_an_aether_pack_keeps_urls_headers_and_captions_out_of_the_browser()
+    {
+        let server = build_test_server("extension-run-aether");
+        let tenant = claim_tenant(&server, "alice");
+        seed_tmdb_movie(&server, 550);
+        let id = seed_aether_pack(&server, tenant, AETHER_RUN_TEST_PACK);
+
+        let (status, run) = invoke_json(&server, "alice", &pstream_run_payload(&id)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {run}");
+        let rows = run["pstreams"].as_array().expect("run rows");
+        assert_eq!(rows.len(), 1, "one resolved row: {run}");
+        let url = rows[0]["url"].as_str().expect("row url");
+        assert!(
+            url.starts_with("/extension-stream/"),
+            "a source row must use the same-origin route: {url}"
+        );
+        assert_eq!(rows[0]["headers"], serde_json::json!([]));
+        assert_eq!(rows[0]["needsProxy"], serde_json::json!(true));
+        assert_eq!(rows[0]["sourceLabel"], serde_json::json!("1080p"));
+        let captions = rows[0]["captions"].as_array().expect("captions");
+        assert_eq!(captions.len(), 2, "caption count is kept: {run}");
+        assert_eq!(captions[0]["url"], serde_json::json!(""));
+        assert_eq!(captions[0]["label"], serde_json::json!("English"));
+        assert_eq!(captions[1]["label"], serde_json::json!("Spanish"));
+        assert_eq!(run["embeds"], serde_json::json!(["source-link-0"]));
+        assert_eq!(
+            run["embedResolvers"],
+            serde_json::json!(["app.marquee.aether-run-test"])
+        );
+
+        let text = serde_json::to_string(&run).expect("run json");
+        for forbidden in [
+            "media.example.com",
+            "REFERER_SENTINEL",
+            "referer",
+            "master.m3u8",
+            "en.vtt",
+            "es.vtt",
+            "embed.example.com",
+            "RUN_EMBED_SENTINEL",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the browser run leaked {forbidden}: {text}"
+            );
+        }
+
+        // The same-origin entry is tenant owned: another tenant gets the
+        // ordinary not found answer before any upstream fetch.
+        let bob = claim_tenant(&server, "bob");
+        assert_ne!(tenant, bob);
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                "bob",
+                HttpRequest::builder().method(Method::GET).uri(url),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn extension_run_serves_the_builtin_catalog() {
+        let server = build_test_server("extension-run-builtin");
+        let _alice = claim_tenant(&server, "alice");
+        let payload =
+            extension_run_payload(crate::ext::builtin::PUBLIC_DOMAIN_ID, "catalog.list", "{}");
+        let (status, run) = invoke_json(&server, "alice", &payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {run}");
+        assert_eq!(run["op"], serde_json::json!("catalog.list"));
+        let items = run["items"].as_array().expect("catalog items");
+        assert_eq!(items.len(), 3, "the built-in sample returns three items");
+        assert_eq!(run["pstreams"], serde_json::json!([]));
     }
 
     #[tokio::test]

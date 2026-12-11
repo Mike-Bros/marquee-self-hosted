@@ -1053,6 +1053,131 @@ impl ExtensionService {
         result?
     }
 
+    /// The web-surface run. It executes the same tenant-bound package host as
+    /// the desktop run and keeps the result shape the bundled picker reads,
+    /// but a browser never receives an upstream URL, header or caption target.
+    ///
+    /// Header-bearing source rows are registered on the authenticated
+    /// same-origin extension stream route, so the row URL becomes that route
+    /// path and the upstream address and headers stay in Rust. Embed links
+    /// keep their index and resolver pairing but not their URL, because the
+    /// page can only hand an index back to `extension_plan`. The ops that
+    /// return a stream URL or take one from the page are not accepted here:
+    /// `extension_plan` owns the embed stage and playback.
+    pub async fn run_scoped_web(
+        &self,
+        proxy: Arc<PstreamProxy>,
+        scope: Scope,
+        extension_id: String,
+        op: String,
+        args: Option<Value>,
+    ) -> AppResult<ExtensionRunResult> {
+        let parsed = ExtensionOp::parse(&op).ok_or_else(|| {
+            AppError::validation("That extension operation is not part of the .mqx v1 API.")
+        })?;
+        match parsed {
+            ExtensionOp::PstreamResolve
+            | ExtensionOp::CatalogList
+            | ExtensionOp::CatalogSearch
+            | ExtensionOp::MetadataGet
+            | ExtensionOp::AvailabilityList => {}
+            ExtensionOp::PstreamEmbed => {
+                return Err(AppError::validation(
+                    "The embed stage runs only inside extension_plan.",
+                ));
+            }
+            ExtensionOp::StreamResolve => {
+                return Err(AppError::validation(
+                    "Use extension_plan to play an extension source.",
+                ));
+            }
+            ExtensionOp::HealthCheck => {
+                return Err(AppError::validation(
+                    "Use extension_health for a health check.",
+                ));
+            }
+        }
+        let media_origins = if parsed == ExtensionOp::PstreamResolve {
+            self.media_origins_scoped(scope, &extension_id).await?
+        } else {
+            Vec::new()
+        };
+        let mut run = self.run_scoped(scope, extension_id, op, args).await?;
+        if parsed == ExtensionOp::PstreamResolve {
+            self.sanitize_web_run(&proxy, scope, &mut run, media_origins)
+                .await?;
+        }
+        Ok(run)
+    }
+
+    /// The manifest media origins of one installed extension in the caller's
+    /// tenant. They let playlist children and redirects of a registered stream
+    /// reach only the hosts the package declared, exactly as `plan_in` does.
+    async fn media_origins_scoped(
+        &self,
+        scope: Scope,
+        extension_id: &str,
+    ) -> AppResult<Vec<crate::ext::net::HostRule>> {
+        let id = extension_id.to_string();
+        self.db
+            .run(move |conn| {
+                let row = crate::db::scoped::extension_get(conn, scope, &id)?
+                    .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                row.manifest()?.allowed_rules()
+            })
+            .await
+    }
+
+    /// Reduce one resolve answer to the safe rows the browser picker expects.
+    /// A header-bearing row is served by the same-origin route, so its URL is
+    /// that route and `needsProxy` is true; a headerless row keeps no URL at
+    /// all. Captions keep their count and labels; `extension_plan` re-resolves
+    /// their URLs when a row plays.
+    async fn sanitize_web_run(
+        &self,
+        proxy: &Arc<PstreamProxy>,
+        scope: Scope,
+        run: &mut ExtensionRunResult,
+        media_origins: Vec<crate::ext::net::HostRule>,
+    ) -> AppResult<()> {
+        let owner = ProxyOwner {
+            tenant_id: scope.tenant_id,
+            extension_id: run.extension_id.clone(),
+        };
+        for stream in &mut run.pstreams {
+            let headers: Vec<(String, String)> = stream
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect();
+            let needs_proxy = !headers.is_empty() || stream.needs_proxy;
+            stream.headers.clear();
+            for caption in &mut stream.captions {
+                caption.url.clear();
+            }
+            if !needs_proxy {
+                // Nothing on this row needs the proxy, so the page gets no URL
+                // at all. `extension_plan` re-resolves the row before it plays.
+                stream.url.clear();
+                stream.needs_proxy = false;
+                continue;
+            }
+            let parsed = Url::parse(&stream.url)
+                .map_err(|_| AppError::playback_rejected("That stream link is not valid."))?;
+            if parsed.to_string().len() > 2048 {
+                return Err(AppError::playback_rejected("That stream link is too long."));
+            }
+            let entry =
+                proxy.register_owned(owner.clone(), parsed, headers, media_origins.clone())?;
+            stream.url = proxy.scoped_url_for(&owner, &entry).await?;
+            stream.needs_proxy = true;
+        }
+        for (index, embed) in run.embeds.iter_mut().enumerate() {
+            *embed = format!("source-link-{index}");
+        }
+        Ok(())
+    }
+
     /// A page may identify a title, but only the local catalogue supplies the
     /// display title and year that a source uses for its own-site search.
     /// Ignore any page-provided copy of those fields.

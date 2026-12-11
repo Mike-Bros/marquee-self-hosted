@@ -920,10 +920,7 @@
                   <button
                     class="button-line"
                     onclick={() => void testCatalog(extension)}
-                    disabled={catalogBusy !== null || !extension.enabled || !desktop}
-                    title={!desktop
-                      ? "Running a package operation is not implemented on the self-hosted server yet."
-                      : undefined}
+                    disabled={catalogBusy !== null || !extension.enabled}
                   >
                     <Icon name="search" size={15} />
                     {catalogBusy === extension.id ? "Testing..." : "Test catalog"}
@@ -1633,13 +1630,6 @@
             built-in sample needs no network request and returns three verified
             legal items.
           </p>
-          {#if !desktop}
-            <p class="panel-note">
-              Running a package operation is not implemented on the self-hosted
-              server yet (HTTP 501), so Test catalog stays disabled here. Listing,
-              toggling, health, logs, verify and playback planning are available.
-            </p>
-          {/if}
         {:else if catalog.items.length === 0}
           <p class="panel-note">
             The catalog test returned no valid rows. Check the log panel for the

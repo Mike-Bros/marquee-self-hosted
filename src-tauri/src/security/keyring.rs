@@ -238,6 +238,25 @@ pub fn delete_tmdb_key() -> AppResult<()> {
     delete_entry(TMDB_KEY_USER)
 }
 
+/// The TMDB key entry name for one verified subject. The deployment default
+/// keeps the bare `tmdb` name; a subject's own key is namespaced by subject so
+/// one caller can never read, replace or clear another caller's key.
+pub fn tmdb_subject_user(subject: &str) -> String {
+    format!("{TMDB_KEY_USER}:subject:{subject}")
+}
+
+pub fn read_tmdb_key_for_subject(subject: &str) -> AppResult<Option<String>> {
+    read_entry(&tmdb_subject_user(subject))
+}
+
+pub fn write_tmdb_key_for_subject(subject: &str, value: &str) -> AppResult<()> {
+    write_entry(&tmdb_subject_user(subject), value)
+}
+
+pub fn delete_tmdb_key_for_subject(subject: &str) -> AppResult<()> {
+    delete_entry(&tmdb_subject_user(subject))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +310,30 @@ mod tests {
     fn malformed_v4_token_is_rejected() {
         let error = Credential::from_key("eyJhbGciOiJIUzI1NiJ9.payload").expect_err("rejected");
         assert_eq!(error.code, crate::error::ErrorCode::Validation);
+    }
+
+    #[test]
+    fn subject_tmdb_keys_are_namespaced_and_encrypted() {
+        let dir = std::env::temp_dir().join(format!("marquee-keyring-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        init_secret_store_path(dir.join("marquee-secret-store.json"));
+        let subject = format!("keyring-test-subject-{}", std::process::id());
+        let other = format!("keyring-test-other-{}", std::process::id());
+        let dummy = "0123456789abcdef0123456789abcdef";
+
+        write_tmdb_key_for_subject(&subject, dummy).expect("write");
+        assert_eq!(
+            read_tmdb_key_for_subject(&subject).expect("read"),
+            Some(dummy.to_string())
+        );
+        assert_eq!(read_tmdb_key_for_subject(&other).expect("read"), None);
+        assert_ne!(tmdb_subject_user(&subject), TMDB_KEY_USER);
+        let raw = std::fs::read_to_string(store_path()).expect("store file");
+        assert!(
+            !raw.contains(dummy),
+            "the encrypted store must not hold the plaintext key"
+        );
+        delete_tmdb_key_for_subject(&subject).expect("delete");
+        assert_eq!(read_tmdb_key_for_subject(&subject).expect("read"), None);
     }
 }

@@ -8,7 +8,7 @@ use crate::image_cache::ImageCache;
 use crate::jellyfin::service::JellyfinService;
 use crate::plex::service::PlexService;
 use crate::proxy::ProxyManager;
-use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
+use crate::security::keyring::{read_tmdb_key, read_tmdb_key_for_subject, Credential, KeyKind};
 use crate::server::native_player::NativePlayback;
 use crate::stremio::service::StremioService;
 use crate::tmdb::service::TmdbService;
@@ -77,5 +77,38 @@ impl AppState {
 
     pub fn key_kind(&self) -> KeyKind {
         self.tmdb.key_kind()
+    }
+
+    /// The caller's TMDB view: the caller's own stored key when one exists,
+    /// otherwise the deployment default this app started with. A key stored
+    /// for one subject is never read for another, so no request can borrow
+    /// another caller's credential.
+    pub fn tmdb_for(&self, subject: &str) -> AppResult<TmdbService> {
+        let credential = match read_tmdb_key_for_subject(subject)? {
+            Some(raw) => match Credential::from_key(&raw) {
+                Ok(credential) => Some(credential),
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code.as_str(),
+                        "stored TMDB key for this subject is not usable"
+                    );
+                    None
+                }
+            },
+            None => self.tmdb.credential(),
+        };
+        Ok(self.tmdb.with_credential(credential))
+    }
+
+    pub fn tmdb_key_present(&self, subject: &str) -> bool {
+        self.tmdb_for(subject)
+            .map(|tmdb| tmdb.has_key())
+            .unwrap_or(false)
+    }
+
+    pub fn tmdb_key_kind(&self, subject: &str) -> KeyKind {
+        self.tmdb_for(subject)
+            .map(|tmdb| tmdb.key_kind())
+            .unwrap_or(KeyKind::None)
     }
 }

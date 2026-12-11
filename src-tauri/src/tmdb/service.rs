@@ -94,6 +94,22 @@ impl TmdbService {
         self.client.clear_credential();
     }
 
+    /// The credential this service holds, if any. Used to build a per-caller
+    /// view that keeps the deployment default when the caller has no key.
+    pub fn credential(&self) -> Option<Credential> {
+        self.client.credential()
+    }
+
+    /// A view of this service with another credential. It shares the database
+    /// handle, the HTTP client and the rate limiter.
+    pub fn with_credential(&self, credential: Option<Credential>) -> Self {
+        Self {
+            db: self.db.clone(),
+            client: self.client.with_credential(credential),
+            version: self.version.clone(),
+        }
+    }
+
     pub fn key_kind(&self) -> KeyKind {
         self.client.key_kind()
     }

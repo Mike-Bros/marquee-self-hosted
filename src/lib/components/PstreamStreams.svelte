@@ -939,7 +939,11 @@
         {/if}
       </div>
     {/each}
-      <p class="pstream-foot">Proxy streams load through the loopback proxy. The page never sends custom headers.</p>
+      <p class="pstream-foot">
+        {desktop
+          ? "Proxy streams load through the local proxy. The page never sends custom headers."
+          : "Proxy streams load through the server's authenticated stream route. The page never sends custom headers."}
+      </p>
     {/if}
   {/if}
 </div>
