@@ -3,6 +3,7 @@
   import {
     apiErrorCode,
     aetherPackImport,
+    aetherPackUpload,
     cloudstreamImport,
     cloudstreamPreview,
     describeApiError,
@@ -15,6 +16,7 @@
     extensionToggle,
     forkRegistryImport,
     forkRegistryPreview,
+    isOfflineError,
     previewCommunityInspection,
     stremioAddonAdd,
     stremioAddonHealth,
@@ -48,6 +50,7 @@
   let extensions = $state<ExtensionInfo[]>([]);
   let loadState = $state<"loading" | "ready" | "error">("loading");
   let loadError = $state("");
+  let loadOffline = $state(false);
   let healthBusy = $state<string | null>(null);
   let catalogBusy = $state<string | null>(null);
   let toggleBusy = $state<string | null>(null);
@@ -120,6 +123,7 @@
   async function load(): Promise<void> {
     loadState = "loading";
     loadError = "";
+    loadOffline = false;
     try {
       extensions = await extensionList();
       const first = extensions[0];
@@ -128,6 +132,7 @@
       if (first) void loadLogs(first.id, false);
     } catch (error) {
       loadError = describeApiError(error);
+      loadOffline = isOfflineError(error);
       loadState = "error";
     }
   }
@@ -319,32 +324,31 @@
     }
   }
 
-  async function chooseAetherFile(): Promise<void> {
-    if (!desktop || aetherBusy) return;
+  async function importAetherFile(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
     aetherError = "";
     aetherMessage = "";
+    aetherBusy = true;
     try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({
-        multiple: false,
-        directory: false,
-        title: "Choose an Aether pack JSON file",
-        filters: [{ name: "Aether pack", extensions: ["json"] }],
-      });
-      if (typeof selected !== "string" || selected.length === 0) return;
-      aetherBusy = true;
-      try {
-        const result = await aetherPackImport(selected);
-        extensions = await extensionList();
-        aetherMessage = `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default. Enable one in the list above to query it.`;
-        aetherTone = "success";
-      } catch (error) {
-        aetherError = describeApiError(error);
-      } finally {
-        aetherBusy = false;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const result = await aetherPackUpload(bytes);
+      extensions = await extensionList();
+      const installedNames = result.installed.join(", ");
+      aetherMessage =
+        result.dropped > 0
+          ? `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default (${installedNames}). Dropped ${result.dropped} bad entr${result.dropped === 1 ? "y" : "ies"}. See the log.`
+          : `Installed ${result.installed.length} Aether source${result.installed.length === 1 ? "" : "s"} disabled by default (${installedNames}). Enable one in the list above to query it.`;
+      aetherTone = "success";
+      if (result.warnings.length > 0) {
+        aetherMessage += ` ${result.warnings.slice(0, 2).join(" ")}`;
       }
     } catch (error) {
       aetherError = describeApiError(error);
+    } finally {
+      aetherBusy = false;
+      input.value = "";
     }
   }
 
@@ -456,21 +460,17 @@
     }
   }
 
-  async function choosePackage(): Promise<void> {
-    if (!desktop || inspectBusy) return;
+  async function inspectPackage(event: Event): Promise<void> {
+    if (inspectBusy) return;
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
     installError = "";
     message = "";
+    inspectBusy = true;
     try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({
-        multiple: false,
-        directory: false,
-        title: "Choose a .mqx package",
-        filters: [{ name: "Marquee extension", extensions: ["mqx"] }],
-      });
-      if (typeof selected !== "string" || selected.length === 0) return;
-      inspectBusy = true;
-      inspection = await extensionInspect(selected);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      inspection = await extensionInspect(bytes);
       sheetPreview = false;
     } catch (error) {
       installError = describeApiError(error);
@@ -478,6 +478,7 @@
       messageTone = "error";
     } finally {
       inspectBusy = false;
+      input.value = "";
     }
   }
 
@@ -496,9 +497,8 @@
 
   async function installPackage(): Promise<void> {
     if (!inspection) return;
-    if (!desktop) {
-      installError =
-        "Install runs in the desktop app. This preview does not read a file or write the SQLite store.";
+    if (!backend) {
+      installError = "No server is reachable. Start Marquee Self-Hosted, then try again.";
       return;
     }
     const wasUpdate = inspection.existingId !== null;
@@ -779,7 +779,7 @@
   {#if loadState === "error"}
     <div class="page-notice">
       <DataNotice
-        title="Extensions could not load"
+        title={loadOffline ? "You are offline" : "Extensions could not load"}
         body={loadError}
         actionLabel="Retry"
         onAction={() => void load()}
@@ -793,7 +793,7 @@
         <div class="panel-head">
           <div>
             <h2 id="installed-title">Installed extensions</h2>
-            <p>Packages are stored in SQLite and run in a fresh QuickJS context per call.</p>
+            <p>Packages are stored in SQLite and run in a fresh QuickJS context per call. Everyone can list, toggle, play, check health, verify and read logs. Only the install owner can install, remove or import, and the server checks that role.</p>
           </div>
           <span class="state-summary num">
             {extensions.length} {extensions.length === 1 ? "package" : "packages"}
@@ -869,7 +869,7 @@
                 </div>
                 <div class="fact">
                   <span>Storage</span>
-                  <span class="num">{extension.storageKb} KB, DPAPI</span>
+                  <span class="num">{extension.storageKb} KB, encrypted server store</span>
                 </div>
                 <div class="fact">
                   <span>Code hash</span>
@@ -920,7 +920,10 @@
                   <button
                     class="button-line"
                     onclick={() => void testCatalog(extension)}
-                    disabled={catalogBusy !== null || !extension.enabled}
+                    disabled={catalogBusy !== null || !extension.enabled || !desktop}
+                    title={!desktop
+                      ? "Running a package operation is not implemented on the self-hosted server yet."
+                      : undefined}
                   >
                     <Icon name="search" size={15} />
                     {catalogBusy === extension.id ? "Testing..." : "Test catalog"}
@@ -1248,20 +1251,27 @@
           {#if aetherError}
             <p class="key-message error" id="aether-source-error" role="alert">{aetherError}</p>
           {/if}
-          {#if desktop}
-            <p class="panel-note desktop-note">
-              Rust fetches the pack with a 10 second timeout and a 5 MB cap, rechecks redirects, validates each entry and stores community packages disabled by default. Paid and DRM hosts are rejected.
-            </p>
-            <button
-              class="button-line preview-sheet-button"
-              type="button"
-              onclick={() => void chooseAetherFile()}
-              disabled={aetherBusy}
-            >
-              <Icon name="plus" size={15} />
-              Choose a pack JSON file
-            </button>
-          {/if}
+          <p class="panel-note desktop-note">
+            The server fetches the pack with a 10 second timeout and a 5 MB cap,
+            rechecks redirects, validates each entry and stores community
+            packages disabled by default. Paid and DRM hosts are rejected. Only
+            the install owner can import.
+          </p>
+          <div class="upload-block">
+            <label class="stremio-label" for="aether-upload">
+              Or choose a pack JSON file
+              <span class="stremio-hint">5 MB maximum. Read as bytes in the browser. No local path is sent.</span>
+            </label>
+            <input
+              id="aether-upload"
+              class="upload-input"
+              type="file"
+              accept=".json,application/json"
+              aria-label="Choose an Aether pack JSON file to import"
+              onchange={(event) => void importAetherFile(event)}
+              disabled={aetherBusy || !backend}
+            />
+          </div>
         </form>
 
         {#if aetherMessage}
@@ -1318,7 +1328,14 @@
               aria-invalid={forkError.length > 0}
               aria-describedby={forkError ? "fork-source-error" : undefined}
             />
-            <button class="button-paper" type="submit" disabled={forkBusy}>
+            <button
+              class="button-paper"
+              type="submit"
+              disabled={forkBusy || !desktop}
+              title={!desktop
+                ? "Fork registry preview is not implemented on the self-hosted server yet."
+                : undefined}
+            >
               <Icon name="search" size={15} />
               {forkBusy ? "Reading..." : "Preview registry"}
             </button>
@@ -1329,6 +1346,12 @@
           {#if desktop}
             <p class="panel-note desktop-note">
               Rust fetches the all.ts registry file with a 10 second timeout and a 5 MB cap, rechecks redirects, reads sources and embeds as text without running them, and validates each entry. Maker blocks without code get generated bridge code when hosts exist. Missing hosts stay not installable. Paid, DRM, private and torrent hosts are rejected.
+            </p>
+          {:else}
+            <p class="panel-note desktop-note">
+              Fork registry preview and import are not implemented on the
+              self-hosted server yet (HTTP 501). The form stays here so the
+              planned shape is visible, and nothing is fetched or written.
             </p>
           {/if}
         </form>
@@ -1401,7 +1424,10 @@
             class="button-paper"
             type="button"
             onclick={() => void importForkRegistry()}
-            disabled={!backend || forkBusy || !forkConsent || !forkPreview.sources.some((entry) => entry.installable)}
+            disabled={!backend || forkBusy || !forkConsent || !forkPreview.sources.some((entry) => entry.installable) || !desktop}
+            title={!desktop
+              ? "Fork registry import is not implemented on the self-hosted server yet."
+              : undefined}
           >
             <Icon name="plus" size={15} />
             {forkBusy ? "Importing..." : "Import disabled"}
@@ -1467,7 +1493,14 @@
               aria-invalid={cloudError.length > 0}
               aria-describedby={cloudError ? "cloudstream-source-error" : undefined}
             />
-            <button class="button-paper" type="submit" disabled={cloudBusy}>
+            <button
+              class="button-paper"
+              type="submit"
+              disabled={cloudBusy || !desktop}
+              title={!desktop
+                ? "CloudStream preview is not implemented on the self-hosted server yet."
+                : undefined}
+            >
               <Icon name="search" size={15} />
               {cloudBusy ? "Reading..." : "Preview list"}
             </button>
@@ -1478,6 +1511,12 @@
           {#if desktop}
             <p class="panel-note desktop-note">
               Rust fetches the list with a 10 second timeout and a 5 MB cap, rechecks redirects, validates name, a .cs3 url, version and status 1, and maps legal rows to disabled packages. Installer rows map to guidance only. Paid, DRM and private rows are rejected.
+            </p>
+          {:else}
+            <p class="panel-note desktop-note">
+              CloudStream preview and import are not implemented on the
+              self-hosted server yet (HTTP 501). The form stays here so the
+              planned shape is visible, and nothing is fetched or written.
             </p>
           {/if}
         </form>
@@ -1548,7 +1587,10 @@
             class="button-paper"
             type="button"
             onclick={() => void importCloudstreamList()}
-            disabled={!backend || cloudBusy || !cloudConsent || !cloudPreview.entries.some((entry) => entry.installable)}
+            disabled={!backend || cloudBusy || !cloudConsent || !cloudPreview.entries.some((entry) => entry.installable) || !desktop}
+            title={!desktop
+              ? "CloudStream import is not implemented on the self-hosted server yet."
+              : undefined}
           >
             <Icon name="plus" size={15} />
             {cloudBusy ? "Importing..." : "Import disabled"}
@@ -1591,6 +1633,13 @@
             built-in sample needs no network request and returns three verified
             legal items.
           </p>
+          {#if !desktop}
+            <p class="panel-note">
+              Running a package operation is not implemented on the self-hosted
+              server yet (HTTP 501), so Test catalog stays disabled here. Listing,
+              toggling, health, logs, verify and playback planning are available.
+            </p>
+          {/if}
         {:else if catalog.items.length === 0}
           <p class="panel-note">
             The catalog test returned no valid rows. Check the log panel for the
@@ -1700,33 +1749,35 @@
             <h2 id="install-title">Install a package</h2>
             <p>One .mqx file, inspected before anything is stored.</p>
           </div>
-          <span class="next-badge" class:ready={desktop}>{desktop ? "Local file" : "Desktop only"}</span>
+          <span class="next-badge" class:ready={backend}>{backend ? "Owner only" : "Preview"}</span>
         </div>
-        <button
-          class="button-paper install-button"
-          onclick={() => void choosePackage()}
-          disabled={!desktop || inspectBusy}
-        >
-          <Icon name="plus" size={15} />
-          {inspectBusy ? "Inspecting..." : "Install .mqx"}
-        </button>
-        {#if !desktop}
-          <p class="panel-note desktop-note">
-            The file picker and install are desktop only. This browser preview
-            cannot read a local file, and it never writes the SQLite package
-            store.
-          </p>
+        <label class="upload-field" for="mqx-upload">
+          <span class="upload-title">Choose a .mqx package</span>
+          <span class="upload-hint">4 MB maximum. Read as bytes in the browser. No local path is sent.</span>
+        </label>
+        <input
+          id="mqx-upload"
+          class="upload-input"
+          type="file"
+          accept=".mqx"
+          aria-label="Choose a .mqx package to inspect"
+          onchange={(event) => void inspectPackage(event)}
+          disabled={inspectBusy}
+        />
+        {#if inspectBusy}
+          <p class="panel-note" role="status">Inspecting the package.</p>
+        {/if}
+        <p class="panel-note">
+          The server inspects the bytes in memory, validates the manifest and
+          legal kind, and shows a permission sheet. Install happens only after you
+          consent, and only the install owner can finish it. A built-in id cannot
+          be replaced.
+        </p>
+        {#if !backend}
           <button class="button-line preview-sheet-button" onclick={openPreviewSheet}>
             <Icon name="info" size={15} />
             Preview the permission sheet
           </button>
-        {:else}
-          <p class="panel-note">
-            Rust reads the file in memory, enforces the 4 MB archive and 2 MB
-            code caps, validates the manifest and legal kind, and shows a
-            permission sheet. Install happens only after you consent. A built-in
-            id cannot be replaced.
-          </p>
         {/if}
         {#if installError}
           <p class="key-message error" role="alert">{installError}</p>
@@ -1745,7 +1796,7 @@
         <div class="fact"><span>Stack</span><span class="num">1 MB</span></div>
         <div class="fact"><span>Isolation</span><span>Fresh runtime per call</span></div>
         <div class="fact"><span>Network</span><span>Declared origins only</span></div>
-        <div class="fact"><span>Storage</span><span>DPAPI, 1 MB maximum</span></div>
+        <div class="fact"><span>Storage</span><span>Encrypted server store, 1 MB maximum</span></div>
       </section>
 
       <section class="panel" aria-labelledby="legal-title">
@@ -2428,16 +2479,6 @@
     color: #d6a15a;
   }
 
-  .install-button {
-    width: 100%;
-  }
-
-  .install-button:disabled {
-    opacity: 0.5;
-    cursor: default;
-    transform: none;
-  }
-
   .preview-sheet-button {
     width: 100%;
     min-height: 38px;
@@ -2525,6 +2566,61 @@
   .stremio-row .button-paper {
     flex: none;
     min-height: 40px;
+  }
+
+  .upload-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 8px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .upload-hint {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.45;
+  }
+
+  .upload-input {
+    display: block;
+    width: 100%;
+    min-height: 38px;
+    padding: 7px 10px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 10px;
+    background: var(--bg);
+    color: var(--ink-2);
+    font-size: 12px;
+  }
+
+  .upload-input:focus-visible {
+    outline: 2px solid var(--ember);
+    outline-offset: 2px;
+  }
+
+  .upload-input:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .upload-input::file-selector-button {
+    margin-right: 10px;
+    padding: 5px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--ink);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .upload-block {
+    margin-top: 12px;
   }
 
   @media (max-width: 1220px) {

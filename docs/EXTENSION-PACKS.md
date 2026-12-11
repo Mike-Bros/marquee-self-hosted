@@ -300,3 +300,73 @@ The tests cover owner-only import through both routes, a row installed disabled 
 - The 5 MB cap is tested just over the boundary, not exactly at it.
 - Same-id re-import keeps the existing enabled flag, pre-existing semantics.
 - An explicit `:443` port is normalized away as on desktop.
+
+## Phase 5: extension frontend on the web
+
+Status as of 2026-12-11. This is the Phase 5 slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Phase 1a is committed at e9b8492, Phase 1b at 60b6085, Phase 2a at dc69056, Phase 3a at 460a70b, Phase 3b at b9b34cc and Phase 4 at 7b4bce5. A worker implemented Phase 5 in six `src/lib` files. It was reviewed, given one precise guard fix, rechecked and accepted for writeback and local commit.
+
+### Code changes
+
+- The six files are `src/lib/api.ts`, `src/lib/ipc.ts`, `src/lib/components/ExtensionsPage.svelte`, `src/lib/components/PermissionSheet.svelte`, `src/lib/components/Player.svelte` and `src/lib/components/PstreamStreams.svelte`.
+- Web upload replaced both desktop file pickers for `.mqx` packages and Aether packs. The browser reads the chosen file into bytes and posts them to the bounded raw route (`/api/extensions/upload/mqx` and `/api/extensions/upload/aether`), which keeps the 4 MB `.mqx` cap and the 5 MB Aether cap. No browser filesystem path is sent, and the desktop dialog plugin is no longer imported by the page.
+- `aetherPackUpload` reports installed names, dropped entries and warnings. `extensionInspect` now takes bytes instead of a path.
+- Enabled commands: `extension_list`, `extension_plan`, `extension_verify`, `extension_progress`, `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health`, `extension_logs` and `aether_pack_import`.
+- Owner-only actions are labelled in the page. Enforcement stays server side through `EXT_DENIED`; there is no client-side role logic.
+- Still 501, and disabled with honest reasons: `extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `fork_registry_preview`, `fork_registry_import`, `cloudstream_preview` and `cloudstream_import`.
+- The guard fix added `|| !desktop` and web reason titles to both the fork and CloudStream import buttons at `ExtensionsPage.svelte` lines 1427 and 1590.
+- Smaller honest-copy changes: storage is described as an encrypted server store instead of DPAPI; a failed extension load says "You are offline" when the transport is unreachable; `ipc.ts` maps an unreachable server to `NETWORK_OFFLINE`; Player shows a 501 notice when the browser check probe is unavailable; PstreamStreams disables the open-link handoff on the web with an honest title.
+- Desktop end needs no change. In a Tauri shell the previous behaviour remains because `desktop` is true.
+
+### Gate and browser evidence
+
+- Gate re-run by the reviewer on the final tree: `pnpm check` exit 0 with 0 errors and 0 warnings; `pnpm build` exit 0 with only the pre-existing chunk-size warning.
+- This writeback session re-ran `pnpm check` on the same working tree: exit 0, 0 errors, 0 warnings. `pnpm build` and the browser pass were not rerun here.
+- The reviewer's own browser pass at 1440x900 and 390x844 reproduced owner install, Aether upload import, remove, member toggle, health logs and denials, Escape, the offline notice, and built-in sample playback with quality subtitle and PiP controls. The built-in sample used was `flower`, not a real movie.
+- The reviewer restored `dist` after the build and deleted the new hashed assets, so only the six `src/lib` files are in the tree.
+
+### Honest limits and residuals
+
+- The picker and player `extension_run` 501 framing is imperfect for a permanent 501. This slice did not change it.
+- Verifying through the picker and the browser-check note are unreachable on the web until `extension_run` exists. That was verified by code only.
+- Open-link gating and the browser-check note tweaks are correct by code, but the browser did not reach them.
+- The mobile sidebar squeeze at 390px is pre-existing app shell behaviour, not introduced by Phase 5.
+- Keyboard refocus after a toggle is pre-existing shared behaviour.
+- The reviewer pass had two untraced HTTP 500 console resource errors.
+- Empty and loading states were verified by code only, because built-ins are always seeded and local responses are fast.
+- No `cargo test` was rerun by the reviewer because Rust is unchanged.
+- No push was made; the Phase 5 commit is local only.
+
+## Phase 5: extension frontend
+
+Status as of 2026-12-11. This is the Phase 5 slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Phase 1a is committed at e9b8492, Phase 1b at 60b6085, Phase 2a at dc69056, Phase 3a at 460a70b, Phase 3b at b9b34cc and Phase 4 at 7b4bce5. A worker implemented Phase 5 in six `src/lib` files, a reviewer checked it and required one precise guard fix, then rechecked and accepted it for writeback and local commit. No push was made.
+
+### What changed
+
+Six frontend files: `src/lib/api.ts`, `src/lib/ipc.ts`, `src/lib/components/ExtensionsPage.svelte`, `src/lib/components/PermissionSheet.svelte`, `src/lib/components/Player.svelte` and `src/lib/components/PstreamStreams.svelte`.
+
+- Web upload replaced both desktop file pickers for `.mqx` packages and Aether packs. The chosen file is read as bytes in the browser and posted to the bounded raw upload route (`POST /api/extensions/upload/mqx` or `/api/extensions/upload/aether`), never as a browser filesystem path. The server caps are 4 MB for `.mqx` and 5 MB for an Aether pack. `extensionInspect` now takes bytes, and `aetherPackUpload` is the new Aether byte import in `api.ts`.
+- `ipc.ts` maps an unreachable server to `NETWORK_OFFLINE` instead of `INTERNAL`, and the Extensions page shows an offline notice with a "You are offline" title when that is the load failure.
+- Enabled commands: `extension_list`, `extension_plan`, `extension_verify`, `extension_progress`, `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health`, `extension_logs` and `aether_pack_import`. Owner-only actions are labelled in the UI, and enforcement is server side through `EXT_DENIED`; there is no client-side role logic.
+- Still 501 and disabled with honest reasons in the UI: `extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `fork_registry_preview`, `fork_registry_import`, `cloudstream_preview` and `cloudstream_import`.
+- The guard fix added `|| !desktop` and a web reason title to both the fork and the CloudStream import buttons at `ExtensionsPage.svelte` lines 1427 and 1590.
+- Smaller copy and gating changes in the same six files: storage copy now says "encrypted server store" instead of DPAPI, Test catalog is disabled on the web with a 501 reason, the browser-check offer in `Player.svelte` says when it is not implemented instead of being silently dropped, and `PstreamStreams.svelte` gates the external open link to desktop and labels the web handoff as unavailable.
+- Desktop end needs no change. In a Tauri shell the previous behaviour remains because `desktop` is true.
+
+### Gate and browser evidence
+
+- Reviewer gate re-run: `pnpm check` exit 0 with 0 errors and 0 warnings. `pnpm build` exit 0 with only the pre-existing chunk-size warning.
+- This writeback session re-ran `pnpm check` on the same tree: 0 errors and 0 warnings.
+- The reviewer's own browser pass at 1440x900 and 390x844 reproduced owner install, Aether upload import, remove, member toggle health logs and denials, Escape, the offline notice, and built-in sample playback with quality subtitle and PiP controls.
+- The reviewer restored `dist` after the build and deleted the new hashed assets, so only the six `src/lib` files are in the tree.
+
+### Honest limits and residuals
+
+- Picker and player `extension_run` 501 framing is imperfect for a permanent 501, and was not changed by this slice.
+- Verify through the picker and the browser-check note are unreachable on the web until `extension_run` exists. This was verified by code only.
+- Open-link gating and the browser-check note tweaks are correct by code but were not reached in the browser.
+- Mobile sidebar squeeze at 390px is pre-existing app shell behaviour, not introduced by Phase 5.
+- Keyboard refocus after toggle is pre-existing shared behaviour.
+- Two untraced HTTP 500 console resource errors were seen in the reviewer pass.
+- Empty and loading states were verified by code only, because builtins are always seeded and local responses are fast.
+- The built-in sample used in the browser pass was flower, not a real movie.
+- No `cargo test` was re-run by the reviewer because no Rust changed. No Rust changed in this slice.

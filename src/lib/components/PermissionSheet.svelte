@@ -320,7 +320,7 @@
           <div><dt>Trust</dt><dd>Community</dd></div>
           <div><dt>Legal kind</dt><dd>{legalLabel(inspection.legalKind)}</dd></div>
           <div><dt>Network</dt><dd>{inspection.network ? "Declared" : "Off"}</dd></div>
-          <div><dt>Storage</dt><dd class="num">{inspection.storageKb} KB, DPAPI</dd></div>
+          <div><dt>Storage</dt><dd class="num">{inspection.storageKb} KB, encrypted server store</dd></div>
           <div><dt>Code size</dt><dd class="num">{bytesLabel(inspection.codeBytes)}</dd></div>
           <div><dt>Archive size</dt><dd class="num">{bytesLabel(inspection.archiveBytes)}</dd></div>
           <div><dt>Icon</dt><dd>{inspection.iconPresent ? "Included" : "Not included"}</dd></div>

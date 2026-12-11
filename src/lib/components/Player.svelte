@@ -235,6 +235,7 @@
   } | null>(null);
   let challengeBusy = $state(false);
   let challengeError = $state("");
+  let challengeUnavailable = $state("");
   let challengeToken = 0;
   let challengeButtonEl = $state<HTMLButtonElement>();
 
@@ -576,6 +577,7 @@
     const input = challengePlanInput();
     if (!input) return;
     challengeBusy = true;
+    challengeUnavailable = "";
     try {
       const probe = await browserCheckProbe(input);
       if (!probe.required || !probe.handle) return;
@@ -587,8 +589,13 @@
       };
       await tick();
       challengeButtonEl?.focus();
-    } catch {
-      // No challenge answer: the ordinary source error stays.
+    } catch (caught) {
+      // The browser check commands are not implemented on the web server
+      // yet. Say so once instead of silently dropping the offer.
+      if (apiErrorCode(caught) === "NOT_IMPLEMENTED") {
+        challengeUnavailable =
+          "Browser verification is not implemented on the self-hosted server yet (HTTP 501). The source error above is the whole answer.";
+      }
     } finally {
       challengeBusy = false;
     }
@@ -4131,6 +4138,9 @@
         <span class="error-mark"><Icon name="alert" size={22} /></span>
         <h2>{mediaErrorTitle}</h2>
         <p>{mediaError}</p>
+        {#if challengeUnavailable}
+          <p class="error-hint">{challengeUnavailable}</p>
+        {/if}
         <div class="error-actions">
           <button class="button-paper" onclick={retryMedia}>
             <Icon name="refresh" size={16} />

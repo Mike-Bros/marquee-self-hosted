@@ -30,7 +30,7 @@
   } from "../player/quality";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
-  import { hasBackend } from "../ipc";
+  import { hasBackend, isTauri } from "../ipc";
   import { openPstreamExternalUrl } from "../pstream";
   import DataNotice from "./DataNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -108,6 +108,7 @@
   let seq = 0;
 
   const backend = $derived(hasBackend());
+  const desktop = $derived(isTauri());
   const visibleStreams = $derived(
     orderSourceRows(
       groups.flatMap((group) =>
@@ -761,8 +762,10 @@
         <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
         {#if embed.canPlay}
           <span class="tag handoff-note">Plays in Marquee</span>
-        {:else}
+        {:else if desktop}
           <span class="tag handoff-note">Opens in browser</span>
+        {:else}
+          <span class="tag handoff-note">Handoff unavailable</span>
         {/if}
       </span>
     </div>
@@ -784,9 +787,11 @@
         class="button-line pstream-open"
         type="button"
         onclick={() => void openEmbed(embed.extensionId, embed.url)}
-        disabled={openingId !== null}
+        disabled={openingId !== null || !desktop}
         aria-label={`Open source link from ${embed.extensionName} in your browser`}
-        title="Open the source link in your browser. It never plays inside Marquee."
+        title={!desktop
+          ? "Opening a source link is not implemented on the self-hosted server yet."
+          : "Open the source link in your browser. It never plays inside Marquee."}
       >
         <Icon name="external" size={14} />
         <span>Open link</span>

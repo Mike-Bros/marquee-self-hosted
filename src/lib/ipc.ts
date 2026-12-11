@@ -87,7 +87,7 @@ export async function invokeCommand<T>(
     });
   } catch {
     throw {
-      code: "INTERNAL",
+      code: "NETWORK_OFFLINE",
       message:
         "The server could not be reached. Check that Marquee Self-Hosted is running, then try again.",
       diagnosticsId: "web-transport",

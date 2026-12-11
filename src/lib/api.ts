@@ -2240,9 +2240,57 @@ export async function extensionList(): Promise<ExtensionInfo[]> {
   return call<ExtensionInfo[]>("extension_list", {});
 }
 
-export async function extensionInspect(path: string): Promise<ExtensionInspect> {
+/**
+ * Send raw package bytes to the bounded upload route. `.mqx` is capped at
+ * 4 MB and an Aether pack at 5 MB by the server, and no filesystem path ever
+ * leaves the browser. The route answers the same DTOs as the invoke commands.
+ */
+async function uploadExtensionBytes<T>(
+  kind: "mqx" | "aether",
+  bytes: Uint8Array,
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/extensions/upload/${kind}`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: new Blob([bytes.slice()]),
+    });
+  } catch {
+    throw new ApiCallError({
+      code: "NETWORK_OFFLINE",
+      message:
+        "The server could not be reached. Check that Marquee Self-Hosted is running, then try again.",
+      diagnosticsId: "extension-upload",
+    });
+  }
+  const text = await response.text();
+  let body: unknown = null;
+  if (text.length > 0) {
+    try {
+      body = JSON.parse(text) as unknown;
+    } catch {
+      body = null;
+    }
+  }
+  if (!response.ok) {
+    if (isApiErrorEnvelope(body)) throw new ApiCallError(body);
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message: `The upload was refused with HTTP ${response.status}.`,
+      diagnosticsId: "extension-upload",
+    });
+  }
+  return body as T;
+}
+
+/**
+ * Inspect an uploaded .mqx without running it. The bytes go to the bounded
+ * upload route; a local path is never part of the request.
+ */
+export async function extensionInspect(data: Uint8Array): Promise<ExtensionInspect> {
   if (!hasBackend()) return previewCommunityInspection();
-  return call<ExtensionInspect>("extension_inspect", { path });
+  return uploadExtensionBytes<ExtensionInspect>("mqx", data);
 }
 
 export async function extensionInstall(
@@ -2404,6 +2452,23 @@ export async function aetherPackImport(source: string): Promise<AetherImportResu
     });
   }
   return call<AetherImportResult>("aether_pack_import", { source: trimmed });
+}
+
+/**
+ * Import an Aether pack from uploaded JSON bytes through the bounded upload
+ * route. The browser sends bytes, never a path. The server installs the
+ * entries disabled by default and only the install owner may import.
+ */
+export async function aetherPackUpload(bytes: Uint8Array): Promise<AetherImportResult> {
+  if (!hasBackend()) {
+    throw new ApiCallError({
+      code: "EXT_PACKAGE_INVALID",
+      message:
+        "Aether pack import runs in the desktop app. This preview does not fetch pack URLs or write the SQLite store.",
+      diagnosticsId: "browser-preview",
+    });
+  }
+  return uploadExtensionBytes<AetherImportResult>("aether", bytes);
 }
 
 export async function forkRegistryPreview(source: string): Promise<ForkRegistryPreview> {

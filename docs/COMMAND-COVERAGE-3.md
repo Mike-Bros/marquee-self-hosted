@@ -92,7 +92,7 @@ Phase 3a (see `docs/EXTENSION-PACKS.md`) implements `extension_inspect`, `extens
 
 ## Boundaries kept
 
-- No frontend source change, no media proxy route change, no container change, no mTLS, no OIDC, no release, no tag and no `marquee-releases` change.
+- No frontend source change in slice 16 (Phase 5 later changed six `src/lib` files, see `docs/EXTENSION-PACKS.md`), no media proxy route change, no container change, no mTLS, no OIDC, no release, no tag and no `marquee-releases` change.
 - No file in the desktop repository was changed.
 - No push was made.
 - No secret value, credential or personal server URL is in this document.
