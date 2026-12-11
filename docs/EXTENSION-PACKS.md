@@ -64,3 +64,23 @@ All checks were run in this session on 2026-12-10 against the sibling files:
 - The testing-only packs were not run against live services, so their working state is the owner's report, not something this session verified.
 - The extension host behavior with the testing-only packs loaded from disk was not exercised in this session.
 - No compile or test run was needed or done in this slice, because no Rust, frontend or product code changed.
+
+## Phase 1a: extension_list web API
+
+Status as of 2026-12-10. The owner accepted all five decisions of the extension web API plan (plan `654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) on 2026-12-10, recorded in project knowledge note `6bd7bd29-3085-4655-a7bb-9b4f23129e3e`. Phase 1a is scoped to `extension_list` only: no built-in seeding, no migration, no extension stream route and no new loopback listener. The other four decisions remain planned, not done.
+
+What changed:
+
+- `extension_list` is the only new dispatch arm in `src-tauri/src/server/dispatch.rs`. Every other extension, fork and CloudStream command still answers the structured `NOT_IMPLEMENTED` error with HTTP 501.
+- `db::scoped::extensions_list` and `db::scoped::extension_get` bind only the verified tenant scope. A tenant id or user id in the request body is never read.
+- `ext::service::list_scoped` maps rows through `info_from_row` to the safe `ExtensionInfo` DTO, in the same source order the desktop list uses.
+- `map_row` and `info_from_row` were widened to `pub(crate)` with unchanged bodies.
+- The server-side SELECT reads the real `manifest_json` and `code` only to derive DTO fields such as capabilities, legal kind, description and embed resolver. `ExtensionInfo` has no field for either, and storage values are never selected, so no raw code, raw manifest or storage value reaches the browser.
+
+Seven new tests: four in `src-tauri/src/server/mod.rs` and three in `src-tauri/src/db/scoped.rs`. They prove cross-tenant invisibility, that a body `tenantId` or `userId` is ignored, that a missing or reserved (`maintenance:local`) subject answers 401, that derived fields are present, and that the wire JSON carries no raw code, raw manifest, storage value, token pattern, or `code` or `manifestJson` key.
+
+Verification and limits:
+
+- Reviewer gate on the final diff: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` 585 passed, 0 failed, 3 ignored, `git diff --check` clean.
+- Not verified: no live browser run in this slice, and no per-command live probe of the 501 names beyond the dispatch fallthrough. No real movie was played through an extension in this slice.
+- Nothing needs to change on the desktop end.

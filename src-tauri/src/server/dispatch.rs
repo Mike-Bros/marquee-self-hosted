@@ -23,6 +23,7 @@ use crate::domain::{
     TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
+use crate::ext::service::ExtensionInfo;
 use crate::player::PlaybackPlan;
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
@@ -75,6 +76,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "season_detail" => to_value(season_detail(state, scope, &args).await?),
         "player_source" => to_value(player_source(state, scope, &subject, &args).await?),
         "player_native_close" => to_value(player_native_close(state, &subject, &args).await?),
+        "extension_list" => to_value(extension_list(state, scope).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -906,4 +908,10 @@ async fn player_source(
 async fn player_native_close(state: &AppState, subject: &str, args: &Value) -> AppResult<()> {
     let session_id = required_string(args, "sessionId")?;
     state.native.stop_owned(subject, &session_id)
+}
+
+/// List the caller's tenant extensions. The body supplies nothing: the scope
+/// was resolved from the verified subject before the command match.
+async fn extension_list(state: &AppState, scope: Scope) -> AppResult<Vec<ExtensionInfo>> {
+    state.extensions.list_scoped(scope).await
 }

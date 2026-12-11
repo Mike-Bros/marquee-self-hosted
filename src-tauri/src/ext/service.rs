@@ -13,6 +13,7 @@ use crate::anilist::{AniListClient, AnimeMapping, LocalAnime};
 use crate::db;
 use crate::db::anime_map;
 use crate::db::extensions::{ExtensionLogRow, ExtensionRow};
+use crate::db::scoped::Scope;
 use crate::db::Db;
 use crate::domain::{ExtVerifyInput, ExtVerifyResult, ExtVerifyRow, ProgressSummary};
 use crate::error::{AppError, AppResult};
@@ -457,6 +458,21 @@ impl ExtensionService {
                 // which lead so the picker and autoplay try them first. Anime
                 // ordering is applied by the picker once it knows the title
                 // kind; this list has no title context.
+                order_source_rows(&mut rows, false);
+                Ok(rows.iter().map(info_from_row).collect())
+            })
+            .await
+    }
+
+    /// The web-surface list: only the caller's tenant rows. Stored code and
+    /// manifest JSON are read server side to derive the DTO fields, and never
+    /// leave the server or reach the wire.
+    pub async fn list_scoped(&self, scope: Scope) -> AppResult<Vec<ExtensionInfo>> {
+        self.db
+            .run(move |conn| {
+                let mut rows = db::scoped::extensions_list(conn, scope)?;
+                // The same source order the desktop list uses, so the picker
+                // and autoplay see preferred sources first.
                 order_source_rows(&mut rows, false);
                 Ok(rows.iter().map(info_from_row).collect())
             })
@@ -2123,7 +2139,7 @@ fn check_imdb_id(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
+pub(crate) fn info_from_row(row: &ExtensionRow) -> ExtensionInfo {
     let manifest = Manifest::from_json(&row.manifest_json).ok();
     ExtensionInfo {
         id: row.id.clone(),

@@ -111,7 +111,7 @@ pub fn get(conn: &Connection, id: &str) -> AppResult<Option<ExtensionRow>> {
     Ok(row)
 }
 
-fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionRow> {
+pub(crate) fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionRow> {
     Ok(ExtensionRow {
         id: row.get(0)?,
         name: row.get(1)?,

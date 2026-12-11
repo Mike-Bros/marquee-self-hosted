@@ -1307,4 +1307,232 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(value["code"], serde_json::json!("NATIVE_SESSION_UNKNOWN"));
     }
+
+    const EXTENSION_CODE_SENTINEL: &str = "CODE_LEAK_SENTINEL";
+    const EXTENSION_MANIFEST_SENTINEL: &str = "MANIFEST_LEAK_SENTINEL";
+    const EXTENSION_STORAGE_SENTINEL: &str = "STORAGE_LEAK_SENTINEL";
+
+    fn claim_tenant(server: &TestServer, subject: &str) -> i64 {
+        server
+            .app
+            .db
+            .with_conn(|conn| crate::db::scoped::resolve_or_claim(conn, subject))
+            .expect("claim subject")
+            .tenant_id
+    }
+
+    /// A valid manifest whose homepage carries the manifest-only sentinel.
+    fn extension_manifest(id: &str, name: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "version": "1.0.0",
+            "apiVersion": "1.1",
+            "kind": "provider",
+            "entry": "index.js",
+            "capabilities": ["catalog", "pstream"],
+            "metadata": {
+                "description": "A sentinel test provider.",
+                "homepage": format!("https://example.com/{EXTENSION_MANIFEST_SENTINEL}")
+            },
+            "availability": { "regions": ["US"] },
+            "stream": { "kinds": ["hls"] },
+            "legal": { "kind": "third-party-explicit" },
+            "permissions": {
+                "network": true,
+                "mediaOrigins": ["https://media.example.com"],
+                "storageKb": 128
+            }
+        })
+        .to_string()
+    }
+
+    /// Code that defines the optional embed stage and carries a body sentinel.
+    fn extension_code() -> String {
+        format!(
+            "const marker = \"{EXTENSION_CODE_SENTINEL}\";\n\
+             globalThis.marquee = {{ \"pstream.embed\": async () => null }};"
+        )
+    }
+
+    fn seed_extension(server: &TestServer, tenant_id: i64, id: &str, name: &str) {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO extensions
+                       (tenant_id, id, name, version, api_version, manifest_json, code,
+                        code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+                     VALUES (?1, ?2, ?3, '1.0.0', '1.1', ?4, ?5, 'sha256-safe', 'community',
+                             1, 128, 100, 200)",
+                    rusqlite::params![
+                        tenant_id,
+                        id,
+                        name,
+                        extension_manifest(id, name),
+                        extension_code().as_bytes()
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO extension_storage
+                       (tenant_id, extension_id, key, value, value_bytes, updated_at)
+                     VALUES (?1, ?2, 'blob', ?3, ?4, 0)",
+                    rusqlite::params![
+                        tenant_id,
+                        id,
+                        EXTENSION_STORAGE_SENTINEL.as_bytes(),
+                        EXTENSION_STORAGE_SENTINEL.len() as i64
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("seed extension");
+    }
+
+    fn extension_ids(items: &serde_json::Value) -> Vec<String> {
+        items
+            .as_array()
+            .expect("extension list array")
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn extension_list_dispatch_is_scoped_per_subject() {
+        let server = build_test_server("extension-list-scope");
+        let alice_tenant = claim_tenant(&server, "alice");
+        let bob_tenant = claim_tenant(&server, "bob");
+        seed_extension(&server, alice_tenant, "test.alice.extension", "Alice Pack");
+        seed_extension(&server, bob_tenant, "test.bob.extension", "Bob Pack");
+
+        let payload = r#"{"command":"extension_list","args":{}}"#;
+        let (status, items) = invoke_json(&server, "alice", payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {items}");
+        let ids = extension_ids(&items);
+        assert!(
+            ids.contains(&"test.alice.extension".to_string()),
+            "alice must see her own extension: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"test.bob.extension".to_string()),
+            "alice must not see bob's extension: {ids:?}"
+        );
+
+        let (status, items) = invoke_json(&server, "bob", payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {items}");
+        let ids = extension_ids(&items);
+        assert!(
+            ids.contains(&"test.bob.extension".to_string()),
+            "bob must see his own extension: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"test.alice.extension".to_string()),
+            "bob must not see alice's extension: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_list_ignores_a_tenant_id_in_the_body() {
+        let server = build_test_server("extension-list-body");
+        let alice_tenant = claim_tenant(&server, "alice");
+        let bob_tenant = claim_tenant(&server, "bob");
+        seed_extension(&server, alice_tenant, "test.alice.extension", "Alice Pack");
+        seed_extension(&server, bob_tenant, "test.bob.extension", "Bob Pack");
+
+        let payload = format!(
+            r#"{{"command":"extension_list","args":{{"tenantId":{alice_tenant},"userId":999}}}}"#
+        );
+        let (status, items) = invoke_json(&server, "bob", &payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {items}");
+        let ids = extension_ids(&items);
+        assert!(
+            ids.contains(&"test.bob.extension".to_string()),
+            "bob keeps his own list: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"test.alice.extension".to_string()),
+            "the body must not select alice's tenant: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_list_refuses_a_missing_or_reserved_subject() {
+        let server = build_test_server("extension-list-subject");
+        let payload = r#"{"command":"extension_list","args":{}}"#;
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, payload).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_list_returns_derived_fields_without_code_or_manifest() {
+        let server = build_test_server("extension-list-safe");
+        let tenant = claim_tenant(&server, "alice");
+        seed_extension(&server, tenant, "test.safe.extension", "Safe Pack");
+
+        let payload = r#"{"command":"extension_list","args":{}}"#;
+        let (status, items) = invoke_json(&server, "alice", payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {items}");
+        let list = items.as_array().expect("extension list array");
+        let item = list
+            .iter()
+            .find(|item| item["id"] == serde_json::json!("test.safe.extension"))
+            .expect("seeded extension");
+        assert_eq!(item["name"], serde_json::json!("Safe Pack"));
+        assert_eq!(item["enabled"], serde_json::json!(true));
+        assert_eq!(item["trust"], serde_json::json!("community"));
+        assert_eq!(item["apiVersion"], serde_json::json!("1.1"));
+        assert_eq!(item["storageKb"], serde_json::json!(128));
+        assert_eq!(item["codeSha256"], serde_json::json!("sha256-safe"));
+        assert_eq!(
+            item["capabilities"],
+            serde_json::json!(["catalog", "pstream"])
+        );
+        assert_eq!(item["legalKind"], serde_json::json!("third-party-explicit"));
+        assert_eq!(
+            item["description"],
+            serde_json::json!("A sentinel test provider.")
+        );
+        assert_eq!(item["embedResolver"], serde_json::json!(true));
+        assert!(item.get("code").is_none(), "no code key: {item}");
+        assert!(
+            item.get("manifestJson").is_none(),
+            "no manifestJson key: {item}"
+        );
+
+        let text = serde_json::to_string(list).expect("extension json");
+        for sentinel in [
+            EXTENSION_CODE_SENTINEL,
+            EXTENSION_MANIFEST_SENTINEL,
+            EXTENSION_STORAGE_SENTINEL,
+        ] {
+            assert!(
+                !text.contains(sentinel),
+                "the extension list leaked {sentinel}: {text}"
+            );
+        }
+        let lower = text.to_ascii_lowercase();
+        for pattern in [
+            "bearer ",
+            "authorization",
+            "token=",
+            "api_key",
+            "access_token",
+            "refresh_token",
+            "secret",
+        ] {
+            assert!(
+                !lower.contains(pattern),
+                "the extension list matched token pattern {pattern}: {text}"
+            );
+        }
+    }
 }

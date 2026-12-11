@@ -16,6 +16,7 @@ use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::db::catalog::{escape_like, load_summaries_with_user_state, resolve_title_id};
+use crate::db::extensions::{map_row, ExtensionRow};
 use crate::db::media::MediaServerRecord;
 use crate::db::now_secs;
 use crate::db::settings::AppSettings;
@@ -431,6 +432,50 @@ fn extension_source_label(
     source: Option<&str>,
 ) -> Option<String> {
     source.and_then(|source| labels.get(source).cloned())
+}
+
+/// The columns an ExtensionInfo is built from. Stored code and manifest JSON
+/// are read only to derive DTO fields (capabilities, legal kind, description,
+/// embed resolver). ExtensionInfo has no field for either, and storage values
+/// are never selected, so no raw value can reach the wire.
+const EXTENSION_SAFE_COLUMNS: &str = "id, name, version, api_version, manifest_json, code, \
+     code_sha256, trust, enabled, storage_kb, installed_at, updated_at, \
+     last_error, last_health_at, last_health_ok, last_health_message";
+
+/// The caller's tenant extensions, builtin rows first and then by name,
+/// case-insensitive. Only the tenant id binds, never a request value.
+pub fn extensions_list(conn: &Connection, scope: Scope) -> AppResult<Vec<ExtensionRow>> {
+    let sql = format!(
+        "SELECT {EXTENSION_SAFE_COLUMNS}
+         FROM extensions
+         WHERE tenant_id = ?1
+         ORDER BY trust = 'builtin' DESC, name COLLATE NOCASE ASC"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map([scope.tenant_id], map_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// One extension row for the caller's tenant, or none. A cross-tenant id
+/// answers as absent, the same rule as every other scoped target.
+pub fn extension_get(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+) -> AppResult<Option<ExtensionRow>> {
+    let sql = format!(
+        "SELECT {EXTENSION_SAFE_COLUMNS}
+         FROM extensions
+         WHERE tenant_id = ?1 AND id = ?2"
+    );
+    let row = conn
+        .query_row(
+            &sql,
+            rusqlite::params![scope.tenant_id, extension_id],
+            map_row,
+        )
+        .optional()?;
+    Ok(row)
 }
 
 pub fn continue_list(
@@ -1644,5 +1689,203 @@ mod tests {
             Ok(())
         })
         .expect("calendar scope");
+    }
+
+    fn seed_extension_row(
+        db: &Db,
+        tenant_id: i64,
+        id: &str,
+        name: &str,
+        code: &str,
+        manifest: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO extensions
+                   (tenant_id, id, name, version, api_version, manifest_json, code,
+                    code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+                 VALUES (?1, ?2, ?3, '1.0.0', '1.1', ?4, ?5, 'sha256-safe', 'community',
+                         1, 128, 100, 200)",
+                rusqlite::params![tenant_id, id, name, manifest, code.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .expect("seed extension");
+    }
+
+    #[test]
+    fn extension_rows_are_scoped_per_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        seed_extension_row(
+            &db,
+            alice.tenant_id,
+            "app.marquee.alice",
+            "Alice Pack",
+            "code",
+            "{}",
+        );
+        db.with_conn(|conn| {
+            let rows = extensions_list(conn, alice)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "app.marquee.alice");
+            assert!(extensions_list(conn, bob)?.is_empty());
+            Ok(())
+        })
+        .expect("extension scope");
+    }
+
+    #[test]
+    fn extension_target_from_another_tenant_is_not_found() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        seed_extension_row(
+            &db,
+            alice.tenant_id,
+            "app.marquee.alice",
+            "Alice Pack",
+            "code",
+            "{}",
+        );
+        db.with_conn(|conn| {
+            assert!(extension_get(conn, alice, "app.marquee.alice")?.is_some());
+            assert!(extension_get(conn, bob, "app.marquee.alice")?.is_none());
+            Ok(())
+        })
+        .expect("cross tenant extension");
+    }
+
+    const EXTENSION_CODE_SENTINEL: &str = "CODE_LEAK_SENTINEL";
+    const EXTENSION_MANIFEST_SENTINEL: &str = "MANIFEST_LEAK_SENTINEL";
+    const EXTENSION_STORAGE_SENTINEL: &str = "STORAGE_LEAK_SENTINEL";
+
+    /// A valid manifest whose homepage carries the manifest-only sentinel.
+    fn extension_manifest(id: &str, name: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "version": "1.0.0",
+            "apiVersion": "1.1",
+            "kind": "provider",
+            "entry": "index.js",
+            "capabilities": ["catalog", "pstream"],
+            "metadata": {
+                "description": "A sentinel test provider.",
+                "homepage": format!("https://example.com/{EXTENSION_MANIFEST_SENTINEL}")
+            },
+            "availability": { "regions": ["US"] },
+            "stream": { "kinds": ["hls"] },
+            "legal": { "kind": "third-party-explicit" },
+            "permissions": {
+                "network": true,
+                "mediaOrigins": ["https://media.example.com"],
+                "storageKb": 128
+            }
+        })
+        .to_string()
+    }
+
+    /// Code that defines the optional embed stage and carries a body sentinel.
+    fn extension_code() -> String {
+        format!(
+            "const marker = \"{EXTENSION_CODE_SENTINEL}\";\n\
+             globalThis.marquee = {{ \"pstream.embed\": async () => null }};"
+        )
+    }
+
+    #[test]
+    fn extension_list_returns_derived_fields_without_code_manifest_or_secret() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let manifest = extension_manifest("app.marquee.leaky", "Leaky Pack");
+        let code = extension_code();
+        seed_extension_row(
+            &db,
+            alice.tenant_id,
+            "app.marquee.leaky",
+            "Leaky Pack",
+            &code,
+            &manifest,
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO extension_storage
+                   (tenant_id, extension_id, key, value, value_bytes, updated_at)
+                 VALUES (?1, 'app.marquee.leaky', 'blob', ?2, ?3, 0)",
+                rusqlite::params![
+                    alice.tenant_id,
+                    EXTENSION_STORAGE_SENTINEL.as_bytes(),
+                    EXTENSION_STORAGE_SENTINEL.len() as i64
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed storage");
+
+        db.with_conn(|conn| {
+            let rows = extensions_list(conn, alice)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].code_text()?, code, "the real code is read");
+            assert_eq!(rows[0].manifest_json, manifest, "the real manifest is read");
+            let items = rows
+                .iter()
+                .map(crate::ext::service::info_from_row)
+                .collect::<Vec<_>>();
+            assert_eq!(items.len(), 1);
+            let item = &items[0];
+            assert_eq!(item.id, "app.marquee.leaky");
+            assert_eq!(item.name, "Leaky Pack");
+            assert!(item.enabled);
+            assert_eq!(item.trust, "community");
+            assert_eq!(item.code_sha256, "sha256-safe");
+            assert_eq!(
+                item.capabilities,
+                vec!["catalog".to_string(), "pstream".to_string()]
+            );
+            assert_eq!(item.legal_kind, "third-party-explicit");
+            assert_eq!(item.description, "A sentinel test provider.");
+            assert!(
+                item.embed_resolver,
+                "pstream.embed in code defines the embed resolver"
+            );
+
+            let json = serde_json::to_string(&items)?;
+            for sentinel in [
+                EXTENSION_CODE_SENTINEL,
+                EXTENSION_MANIFEST_SENTINEL,
+                EXTENSION_STORAGE_SENTINEL,
+            ] {
+                assert!(
+                    !json.contains(sentinel),
+                    "the extension list leaked {sentinel}: {json}"
+                );
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&json)?;
+            let object = parsed[0].as_object().expect("extension object");
+            assert!(!object.contains_key("code"), "no code key: {json}");
+            assert!(
+                !object.contains_key("manifestJson"),
+                "no manifestJson key: {json}"
+            );
+            let lower = json.to_ascii_lowercase();
+            for pattern in [
+                "bearer ",
+                "authorization",
+                "token=",
+                "api_key",
+                "access_token",
+                "refresh_token",
+                "secret",
+            ] {
+                assert!(
+                    !lower.contains(pattern),
+                    "the extension list matched token pattern {pattern}: {json}"
+                );
+            }
+            Ok(())
+        })
+        .expect("safe extension list");
     }
 }
