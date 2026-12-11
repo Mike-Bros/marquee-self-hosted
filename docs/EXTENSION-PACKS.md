@@ -361,7 +361,7 @@ The new tests cover a missing or reserved subject, a smuggled url, header, token
 
 ### Honest limits and residuals
 
-No real playback proof and no live TMDB call were run by the reviewer. The TMDB live smoke test stays ignored, and the gate runs used dummy credentials and a mock upstream. No real movie is claimed to have played.
+No real playback proof and no live TMDB call were run by the reviewer. The TMDB live smoke test stays ignored, and the gate runs used dummy credentials and a mock upstream. No real movie is claimed to have played. That no-real-movie statement is superseded by the final live proof through the product UI recorded below.
 
 1. Background season-episode refresh inside `extension_plan` uses only the deployment credential through `read_tmdb_key` at `ext/service.rs` lines 2129 to 2134, so a subject with only their own key and no deployment default misses that background episode cache. Playback itself is unaffected because numbers come from plan input and `season_detail` uses `tmdb_for(subject)`. Precise later fix: thread the verified subject or a ready `TmdbService` view through `plan_scoped` and `plan_in` into `ensure_season_episodes`.
 2. `SettingsPage.svelte` line 304 always says "Key cleared. Using the demo catalogue." even when a deployment default exists. State stays correct, only the copy is wrong. A conditional on `result.demoMode` fixes it later.
@@ -371,3 +371,31 @@ No real playback proof and no live TMDB call were run by the reviewer. The TMDB 
 6. Pre-existing and unchanged: `extension_plan` returns a direct upstream URL for headerless web-decoder rows by design and `prepare_plan` rewrites only native-decoder variants. No headers or secrets are in that path; it was accepted with earlier phases and is flagged here for accuracy only.
 
 No push was made. Remote main remains at aca70bd, and this closing slice is a local commit only.
+
+## Final live proof through the product UI
+
+Status as of 2026-12-11. This is the final live proof of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`), run by a verification child at HEAD 559e5eb. A real movie played through the product Play button, so this supersedes the earlier no-real-movie statement in the closing slice above. No push was made.
+
+### Setup
+
+- Fresh build: `cargo build --manifest-path src-tauri/Cargo.toml --bin marquee-self-hosted-server`, new binary at 12:19:53. The frontend was built into a temporary dist with `pnpm exec vite build --outDir <temp> --emptyOutDir`.
+- The server ran on loopback `127.0.0.1:18831` with a temporary data dir and process-only `FRONT_PROXY_SHARED_SECRET` and `APP_SECRET_KEY`, fronted by a minimal proof-injecting Node proxy on `127.0.0.1:18834` with subject `verify-owner`. Direct `GET /healthz` without proof answered 401; through the proxy it answered 200.
+- Aether import: `POST /api/extensions/upload/aether` with `extensions/aether-source-pack.json` returned installed `app.marquee.aether`, dropped 0 and empty warnings. The pack was then enabled.
+- TMDB key: saved through the product Settings page, with the value typed from the private secret file into `#tmdb-key` and the Save key button clicked. `tmdb_set_key` returned 200, the page showed "Key saved. Live data is now on." and the field cleared. `bootstrap` then returned `demoMode=false`, `tmdbKeyPresent=true` and `tmdbKeyKind=api_key`. The key value was never printed, logged, copied or written anywhere.
+
+### Iron Man (TMDB 1726) through the actual product UI
+
+- The detail Aether block showed one stream, one via proxy, zero with subtitles, zero source links, zero verified and one may work. The Play control appeared enabled with aria-label "Play HLS from Aether in Marquee", and a real mouse click moved the app to `#/watch/tmdb%3Amovie%3A1726`.
+- Video samples, one per second: `currentTime` 1.16, 2.17, 3.18, 4.19, 5.2, 6.21, 7.22, 8.23, 9.24, 10.25. `readyState` 4 throughout, `paused` false, duration 7561.68, `video.error` null, buffered end grew from 20.02 to 110.02, `textTracks` empty, player text `0:10 / 2:06:00`.
+- Every `/extension-stream` response was 200, and `extension_progress` answered 200 during playback. `continue_list` afterwards holds Iron Man with `positionSec` 10, `durationSec` 7560 and `lastSource` player.
+- The console showed only 501 resource errors for the still-unimplemented commands `image_cache_resolve`, `image_cache_stats`, `media_server_list`, `stremio_addon_list` and `browser_check_probe`, with no page errors.
+- A real movie played through the product Play button: yes, observed.
+
+### What did not play
+
+- Game of Thrones 1399 S1E1: the Play control appeared and a click opened `#/watch/tmdb%3Atv%3A1399`, but the player showed "This stream did not start. The source answered 502." with no video element, and the `/extension-stream` request answered 502. This is an upstream Aether failure, not a product defect.
+- Captions: the Aether subtitle service answered 502 for both titles, including when requested directly outside Marquee. Both source blocks reported zero with subtitles and no text track existed, so caption visibility could not be observed. This is provider side, not a product defect.
+
+Unverified: caption rendering, audio output, GoT playback while the upstream is down, a member-role user, and any browser other than Edge. No product defect was found.
+
+Cleanup: the server and proxy were stopped, the ports were no longer listening, the temp folder was deleted and no background process remained. The verification left `git status` unchanged: no tracked file changed and nothing was staged.
