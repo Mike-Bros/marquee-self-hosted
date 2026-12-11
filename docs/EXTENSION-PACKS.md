@@ -226,3 +226,77 @@ The reviewer judged a header-bearing row that answers unverified as honest and a
 - Cross-tenant cache isolation and library `last_activity_at` tenant scoping are code inspected only, not directly asserted.
 - Series progress with an episode id is not separately tested.
 - The delegated maintenance tenant progress path preserves the old behavior.
+
+## Phase 4: Aether pack import
+
+Status as of 2026-12-11. This is the Phase 4 slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Decision 1 keeps imports owner-only. Decision 4 is a bounded upload plus a validated https URL import, with no local browser path. Decision 5 keeps the fork and CloudStream commands at 501. Phase 1a is committed at e9b8492, Phase 1b at 60b6085, Phase 2a at dc69056, Phase 3a at 460a70b and Phase 3b at b9b34cc. A SubQ worker implemented Phase 4 in four Rust files and Muse Ember reviewed and accepted it for writeback and local commit with no fix required.
+
+### Code changes
+
+- `aether_pack_import` is a new web dispatch arm in `src-tauri/src/server/dispatch.rs`. It is reachable from an https URL through `/api/invoke`, or from the existing bounded raw upload route `POST /api/extensions/upload/aether`.
+- The import is owner-only: the role is read from `users.role` for the verified scope user id, never from a header or request body. A member is refused before any fetch starts.
+- `AetherImportArgs` accepts only `source` with `deny_unknown_fields`, so no local filesystem path is expressible from the WebView. The URL and upload branches meet in `AetherPackSource`, which has only `Url` and `Upload` variants.
+- `validate_web_pack_url` keeps the desktop origin rules and adds the pack denylist: https only, no userinfo, no non-default port, no private or localhost host, and no denied media host.
+- `next_web_redirect_url` pins every redirect hop to the validated pack host and refuses denied hosts before the next request is sent. `fetch_pack_web` uses it; the desktop `fetch_pack` keeps `next_redirect_url`.
+- Imports parse with the real Aether parser (`parse_pack`), install tenant scoped in the owner tenant as community trust and disabled by default, and run no package code. The result carries only installed ids, dropped count and warnings.
+- The 5 MB Aether cap, 4 MB mqx cap and 1 MB invoke cap are unchanged.
+- The same-origin stream route, native playback, `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` were not changed.
+
+### Gate and verification
+
+Reviewer gate rerun on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 619 passed, 0 failed, 3 ignored, `git diff --check` clean.
+
+This writeback session re-ran `cargo fmt --all -- --check` (exit 0), `cargo clippy --all-targets -- -D warnings` (exit 0), `cargo test` (619 passed, 0 failed, 3 ignored) and `git diff --check` (clean) on the same working tree.
+
+Seven new tests cover the import. In `src-tauri/src/ext/aether.rs`: the web URL allowlist, redirects pinned to the pack host, and capped text-only uploaded bytes. In `src-tauri/src/ext/service.rs`: an import installs disabled with community trust and drops a paid-host entry. In `src-tauri/src/server/mod.rs`: owner-only install through the upload route with no code run and no leak, URL import refusing local paths and bad hosts while writing no row, and the missing or reserved subject refusal on both the invoke and upload routes.
+
+### What remains NOT_IMPLEMENTED
+
+`extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `fork_registry_preview`, `fork_registry_import`, `cloudstream_preview` and `cloudstream_import` still answer the structured `NOT_IMPLEMENTED` error with HTTP 501.
+
+### Honest limits and residuals
+
+- No live network fetch, no live redirect server, no browser run and no real movie played in this slice.
+- No imported Aether source was executed. The test pack throws if run, and it is installed disabled.
+- No production on-disk database upgrade was exercised.
+- DNS rebinding is not pinned. Literal private, loopback and link-local hosts are rejected, but a public hostname that resolves to a private address is not checked. This matches the desktop rule. It is judged acceptable because the import is owner-only, a bounded GET with no credentials, and the response is parsed on the server and never returned to the browser.
+- The 5 MB cap is tested just over the boundary, not exactly at it.
+- A same-id re-import keeps the existing enabled flag. That is pre-existing semantics.
+- An explicit `:443` port is normalized away, as on desktop.
+
+Nothing needs to change on the desktop end.
+
+## Phase 4: aether_pack_import
+
+Status as of 2026-12-11. This is the Phase 4 slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted: decision 1 is owner-only imports, decision 4 is a bounded upload plus a validated https URL import with no local browser path, and decision 5 keeps fork and CloudStream at 501. Phase 1a is committed at e9b8492, Phase 1b at 60b6085, Phase 2a at dc69056, Phase 3a at 460a70b and Phase 3b at b9b34cc. A SubQ worker implemented Phase 4 in four Rust files and Muse Ember reviewed and accepted it for writeback and local commit with no fix required. No push was made.
+
+### Code changes
+
+- `aether_pack_import` is a new dispatch arm in `src-tauri/src/server/dispatch.rs`. It is web reachable from an https URL (`{ "source": "https://..." }`, `deny_unknown_fields`) or from the existing bounded upload route `POST /api/extensions/upload/aether`, which now imports the Aether body instead of answering 501.
+- The import is owner-only. The role is read from `users.role` on the verified scope, never from a header or request body, and a member answers `EXT_DENIED`.
+- No local filesystem path is expressible from the WebView. `AetherPackSource` has only `Url` and `Upload` variants, `read_pack_bytes` takes bytes rather than a path, and a `path` field, a Windows or `/tmp` path, a `file://` URL or an `http://` URL answers `VALIDATION`.
+- `validate_web_pack_url` keeps the desktop origin rules and adds the pack denylist: https only, no userinfo, no non-default port, no private or localhost host and no denied media host.
+- `next_web_redirect_url` pins every redirect hop to the validated pack host and refuses a denied host before the hop is followed. `fetch_pack_web` uses it with the same 10 second timeout, 5 MB cap and three redirect rechecks as the desktop fetch.
+- Imports parse with the real Aether parser. The service installs tenant scoped in the owner tenant as community trust and disabled by default, runs no package code, and returns only installed ids, dropped count and warnings. Logs bind the same tenant and name no URL, host or code.
+- The 5 MB Aether cap, 4 MB mqx cap and 1 MB invoke cap are unchanged.
+- Same-origin stream route, native playback, `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` are unchanged. No desktop change is needed.
+
+### Gate and verification
+
+Reviewer gate rerun on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 619 passed, 0 failed, 3 ignored, `git diff --check` clean.
+
+The tests cover owner-only import through both routes, a row installed disabled with community trust only in the owner tenant, cross-tenant invisibility with a cross-tenant log read answering not found, no code or credential sentinel in the import result, URL and path refusals, a missing or reserved subject on both routes, and an Aether upload body reaching the real parser instead of 501.
+
+### What remains NOT_IMPLEMENTED
+
+`extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `fork_registry_preview`, `fork_registry_import`, `cloudstream_preview` and `cloudstream_import` still answer the structured `NOT_IMPLEMENTED` error with HTTP 501.
+
+### Honest limits and residuals
+
+- No live network fetch, no live redirect server, no browser run and no real movie played.
+- No imported Aether source was executed. The test pack throws if run, and it is installed disabled.
+- No production on-disk database upgrade.
+- DNS rebinding is not pinned. Literal private loopback and link-local hosts are rejected, but a public hostname resolving to a private address is not checked. This is the same as the desktop rule, judged acceptable because import is owner-only, a bounded GET with no credentials, and the response is parsed server side and never returned to the browser.
+- The 5 MB cap is tested just over the boundary, not exactly at it.
+- Same-id re-import keeps the existing enabled flag, pre-existing semantics.
+- An explicit `:443` port is normalized away as on desktop.

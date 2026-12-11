@@ -95,6 +95,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "extension_progress" | "extension_progress_set" => {
             to_value(extension_progress_set(state, scope, &args).await?)
         }
+        "aether_pack_import" => to_value(aether_pack_import(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -1019,6 +1020,14 @@ struct ExtensionProgressArgs {
     input: PstreamProgressInput,
 }
 
+/// A pack URL import takes one https URL. Uploaded packs arrive on the bounded
+/// raw upload route, and a local path is not part of this shape.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AetherImportArgs {
+    source: String,
+}
+
 fn strict_input<T>(args: &Value) -> AppResult<T>
 where
     T: serde::de::DeserializeOwned,
@@ -1159,4 +1168,26 @@ async fn extension_progress_set(
 ) -> AppResult<ProgressSummary> {
     let input: ExtensionProgressArgs = strict_input(args)?;
     state.extensions.progress_scoped(scope, input.input).await
+}
+
+/// Import an Aether pack from a validated https URL. The owner role is read
+/// from users.role for the resolved scope. The service parses the pack with
+/// the real Aether parser and installs each entry in the caller tenant,
+/// disabled by default, without running package code. Uploaded packs use the
+/// bounded raw upload route instead, and a local path is refused by the
+/// strict argument shape.
+async fn aether_pack_import(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<crate::ext::aether::AetherImportResult> {
+    let input: AetherImportArgs = strict_input(args)?;
+    state
+        .extensions
+        .aether_import_scoped(
+            scope,
+            crate::ext::service::AetherPackSource::Url(input.source),
+            state.version.to_string(),
+        )
+        .await
 }

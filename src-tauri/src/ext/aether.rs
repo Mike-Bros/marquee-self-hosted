@@ -89,6 +89,21 @@ fn check_pack_origin(url: &Url) -> AppResult<()> {
     Ok(())
 }
 
+/// The web pack URL rule. It keeps the desktop origin rules and adds the
+/// pack allowlist: a pack may not be fetched from a paid-service or DRM
+/// host. The host of the returned URL is the allowlist every redirect must
+/// stay on.
+pub fn validate_web_pack_url(raw: &str) -> AppResult<Url> {
+    let url = validate_pack_url(raw)?;
+    let host = url.host_str().unwrap_or_default();
+    if host.is_empty() || denied_media_host(host) {
+        return Err(AppError::extension_denied(
+            "That pack host is not allowed. Packs must live on a public file host.",
+        ));
+    }
+    Ok(url)
+}
+
 pub fn next_redirect_url(current: &Url, location: &str, hops: usize) -> AppResult<Url> {
     if hops >= MAX_REDIRECTS {
         return Err(AppError::extension_denied(
@@ -110,7 +125,36 @@ pub fn next_redirect_url(current: &Url, location: &str, hops: usize) -> AppResul
     Ok(next)
 }
 
+/// The web redirect rule: the existing recheck runs first, then the next hop
+/// must stay on the host validated for this pack and outside the denied host
+/// list. A redirect is refused here, before any request to it is sent.
+pub fn next_web_redirect_url(
+    current: &Url,
+    location: &str,
+    hops: usize,
+    pack_host: &str,
+) -> AppResult<Url> {
+    let next = next_redirect_url(current, location, hops)?;
+    let next_host = next.host_str().unwrap_or_default();
+    if !next_host.eq_ignore_ascii_case(pack_host) || denied_media_host(next_host) {
+        return Err(AppError::extension_denied(
+            "That pack redirects to a host Marquee cannot use.",
+        ));
+    }
+    Ok(next)
+}
+
 pub async fn fetch_pack(url: &Url, version: &str) -> AppResult<String> {
+    fetch_pack_with(url, version, false).await
+}
+
+/// The web fetch: every redirect is rechecked and pinned to the pack host.
+pub async fn fetch_pack_web(url: &Url, version: &str) -> AppResult<String> {
+    fetch_pack_with(url, version, true).await
+}
+
+async fn fetch_pack_with(url: &Url, version: &str, pin_host: bool) -> AppResult<String> {
+    let pack_host = url.host_str().unwrap_or_default().to_string();
     let http = Client::builder()
         .user_agent(format!("Marquee/{version}"))
         .timeout(Duration::from_secs(10))
@@ -135,7 +179,11 @@ pub async fn fetch_pack(url: &Url, version: &str) -> AppResult<String> {
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(|| AppError::extension_invalid("That pack redirect has no target."))?
                 .to_string();
-            current = next_redirect_url(&current, &location, hops)?;
+            current = if pin_host {
+                next_web_redirect_url(&current, &location, hops, &pack_host)?
+            } else {
+                next_redirect_url(&current, &location, hops)?
+            };
             hops += 1;
             continue;
         }
@@ -214,6 +262,15 @@ pub fn read_pack_file(path: &str) -> AppResult<String> {
         return Err(AppError::extension_invalid("That pack is too large."));
     }
     String::from_utf8(data).map_err(|_| AppError::extension_invalid("That pack is not text."))
+}
+
+/// A pack uploaded through the bounded raw route. No path and no file open:
+/// the route already bounds the body and the size is checked again here.
+pub fn read_pack_bytes(bytes: Vec<u8>) -> AppResult<String> {
+    if bytes.len() as u64 > MAX_PACK_BYTES {
+        return Err(AppError::extension_invalid("That pack is too large."));
+    }
+    String::from_utf8(bytes).map_err(|_| AppError::extension_invalid("That pack is not text."))
 }
 
 pub fn parse_pack(text: &str) -> AppResult<(Vec<ValidEntry>, usize, Vec<String>)> {
@@ -684,6 +741,54 @@ mod tests {
         assert_eq!(next.as_str(), "https://packs.example.com/other.json");
         assert!(next_redirect_url(&current, "https://192.168.50.20/other.json", 0).is_err());
         assert!(next_redirect_url(&current, "/other.json", 3).is_err());
+    }
+
+    #[test]
+    fn web_pack_url_keeps_the_allowlist() {
+        assert!(validate_web_pack_url("https://packs.example.com/list.json").is_ok());
+        for raw in [
+            "http://packs.example.com/list.json",
+            "https://user:secret@packs.example.com/list.json",
+            "https://packs.example.com:8443/list.json",
+            "https://localhost/list.json",
+            "https://192.168.50.20/list.json",
+            "https://netflix.com/list.json",
+        ] {
+            assert!(validate_web_pack_url(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn web_redirects_are_pinned_to_the_pack_host() {
+        let current = Url::parse("https://packs.example.com/list.json").expect("url");
+        assert!(next_web_redirect_url(&current, "/next.json", 0, "packs.example.com").is_ok());
+        for target in [
+            "https://elsewhere.example.com/list.json",
+            "https://netflix.com/list.json",
+            "https://192.168.50.20/list.json",
+            "http://packs.example.com/list.json",
+            "https://user:secret@packs.example.com/list.json",
+            "https://packs.example.com:8443/list.json",
+        ] {
+            assert!(
+                next_web_redirect_url(&current, target, 0, "packs.example.com").is_err(),
+                "{target}"
+            );
+        }
+        assert!(
+            next_web_redirect_url(&current, "/next.json", MAX_REDIRECTS, "packs.example.com")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn uploaded_pack_bytes_are_capped_and_must_be_text() {
+        assert_eq!(
+            read_pack_bytes(br#"{"sources":[]}"#.to_vec()).expect("text"),
+            r#"{"sources":[]}"#
+        );
+        assert!(read_pack_bytes(vec![0xff]).is_err());
+        assert!(read_pack_bytes(vec![0u8; MAX_PACK_BYTES as usize + 1]).is_err());
     }
 
     #[test]

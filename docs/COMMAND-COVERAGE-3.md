@@ -88,7 +88,7 @@ Not verified in this session: a browser click-through against a running server b
 
 `extension_list` and `extension_plan` are implemented (Phase 1a and Phase 2a, see `docs/EXTENSION-PACKS.md`). Phase 3a added the six management commands and Phase 3b added `extension_verify` and `extension_progress`, the latter also accepted as `extension_progress_set`.
 
-Phase 3a (see `docs/EXTENSION-PACKS.md`) implements `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. Phase 3b implements `extension_verify` and `extension_progress`, aliased with `extension_progress_set`, both bound to the verified subject tenant. Still 501: `extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, `aether_pack_import`, the fork commands and the CloudStream commands.
+Phase 3a (see `docs/EXTENSION-PACKS.md`) implements `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. Phase 3b implements `extension_verify` and `extension_progress`, aliased with `extension_progress_set`, both bound to the verified subject tenant. Phase 4 implements `aether_pack_import`, owner-only, from a validated https URL or the bounded upload route. Still 501: `extension_run`, `extension_open`, `browser_check_probe`, `browser_check_open`, `browser_check_poll`, `browser_check_cancel`, the fork commands and the CloudStream commands.
 
 ## Boundaries kept
 

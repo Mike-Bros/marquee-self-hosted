@@ -199,6 +199,21 @@ pub struct ExtensionLogEntry {
     pub created_at: i64,
 }
 
+/// A pack body from the web surface. Only a validated https URL or bounded
+/// uploaded bytes are accepted; a local filesystem path has no variant.
+#[derive(Debug, Clone)]
+pub enum AetherPackSource {
+    Url(String),
+    Upload(Vec<u8>),
+}
+
+/// User-facing labels for one import loop. They never carry a URL or a host.
+struct ImportLabels<'a> {
+    origin_label: &'a str,
+    log_line: &'a str,
+    empty_message: &'a str,
+}
+
 pub struct ExtensionService {
     db: Db,
     calls: Arc<Semaphore>,
@@ -626,6 +641,48 @@ impl ExtensionService {
         Ok(())
     }
 
+    /// The web Aether import. Owner-only, from the verified subject scope.
+    /// Only a validated https pack URL or bounded uploaded bytes reach here;
+    /// a local filesystem path has no variant. The pack is parsed by the same
+    /// parser as the desktop path, its entries install in the caller's tenant,
+    /// and no package code runs during import.
+    pub async fn aether_import_scoped(
+        &self,
+        scope: Scope,
+        source: AetherPackSource,
+        app_version: String,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        let owner = self
+            .db
+            .run(move |conn| crate::db::scoped::user_is_owner(conn, scope))
+            .await?;
+        if !owner {
+            return Err(AppError::extension_denied(
+                "Only the install owner can import Aether packs.",
+            ));
+        }
+        let text = match source {
+            AetherPackSource::Url(raw) => {
+                let url = crate::ext::aether::validate_web_pack_url(&raw)?;
+                crate::ext::aether::fetch_pack_web(&url, &app_version).await?
+            }
+            AetherPackSource::Upload(bytes) => crate::ext::aether::read_pack_bytes(bytes)?,
+        };
+        let (entries, dropped, warnings) = crate::ext::aether::parse_pack(&text)?;
+        self.install_valid_entries_for(
+            scope,
+            entries,
+            dropped,
+            warnings,
+            ImportLabels {
+                origin_label: "pack source",
+                log_line: "Aether pack entry installed disabled by default.",
+                empty_message: "That pack has no usable sources.",
+            },
+        )
+        .await
+    }
+
     /// Import an Aether pack from a user pasted URL or a local JSON file path.
     /// The pack is fetched in Rust with a 10 second timeout, a 5 MB cap and
     /// three redirect rechecks. Each entry maps to one community pstream
@@ -697,12 +754,42 @@ impl ExtensionService {
     async fn install_valid_entries(
         &self,
         entries: Vec<crate::ext::aether::ValidEntry>,
-        mut dropped: usize,
-        mut warnings: Vec<String>,
+        dropped: usize,
+        warnings: Vec<String>,
         origin_label: &str,
         log_line: &str,
         empty_message: &str,
     ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        self.install_valid_entries_for(
+            Scope::maintenance(),
+            entries,
+            dropped,
+            warnings,
+            ImportLabels {
+                origin_label,
+                log_line,
+                empty_message,
+            },
+        )
+        .await
+    }
+
+    /// Install parsed pack entries in one tenant. New rows start disabled and
+    /// keep their enabled flag on a same-id update. Logs bind the same tenant
+    /// and name no URL, host or code.
+    async fn install_valid_entries_for(
+        &self,
+        scope: Scope,
+        entries: Vec<crate::ext::aether::ValidEntry>,
+        mut dropped: usize,
+        mut warnings: Vec<String>,
+        labels: ImportLabels<'_>,
+    ) -> AppResult<crate::ext::aether::AetherImportResult> {
+        let ImportLabels {
+            origin_label,
+            log_line,
+            empty_message,
+        } = labels;
         let mut installed_ids = Vec::new();
         for entry in entries {
             let entry_id = entry.id.clone();
@@ -728,23 +815,19 @@ impl ExtensionService {
             self.db
                 .run(move |conn| {
                     let existing =
-                        db::extensions::get(conn, MAINTENANCE_TENANT_ID, &manifest_clone.id)?;
-                    let row = db::extensions::install_community(
+                        crate::db::scoped::extension_get(conn, scope, &manifest_clone.id)?;
+                    let row = crate::db::scoped::extension_install_community(
                         conn,
-                        MAINTENANCE_TENANT_ID,
+                        scope,
                         &manifest_clone,
                         &code_clone,
                         &code_sha_clone,
                     )?;
                     if existing.is_none() {
-                        db::extensions::set_enabled(conn, MAINTENANCE_TENANT_ID, &row.id, false)?;
+                        db::extensions::set_enabled(conn, scope.tenant_id, &row.id, false)?;
                     }
-                    db::extensions::insert_log(
-                        conn,
-                        MAINTENANCE_TENANT_ID,
-                        &row.id,
-                        "info",
-                        &log_line,
+                    crate::db::scoped::extension_insert_log(
+                        conn, scope, &row.id, "info", &log_line,
                     )?;
                     Ok::<_, AppError>(())
                 })

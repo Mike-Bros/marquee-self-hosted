@@ -152,10 +152,10 @@ async fn invoke_handler(
 }
 
 /// The bounded package upload route. It accepts raw bytes only: .mqx inspects
-/// through the in-memory package reader at 4 MB, and an Aether pack shape is
-/// bounded at 5 MB while the import action itself stays not implemented in
-/// this slice. No local path is ever accepted from the browser and no bytes are
-/// written to disk.
+/// through the in-memory package reader at 4 MB, and an Aether pack is bounded
+/// at 5 MB, parsed by the real Aether parser and installed owner-only in the
+/// caller's tenant, disabled by default. No local path is ever accepted from
+/// the browser and no bytes are written to disk.
 async fn extension_upload_handler(
     State(state): State<Arc<ServerState>>,
     Extension(subject): Extension<RemoteUser>,
@@ -197,7 +197,21 @@ async fn extension_upload_handler(
                 Err(error) => error_response(error),
             }
         }
-        UploadKind::Aether => error_response(AppError::not_implemented()),
+        UploadKind::Aether => {
+            match state
+                .app
+                .extensions
+                .aether_import_scoped(
+                    scope,
+                    crate::ext::service::AetherPackSource::Upload(bytes.to_vec()),
+                    state.app.version.to_string(),
+                )
+                .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err(error) => error_response(error),
+            }
+        }
     }
 }
 
@@ -1855,7 +1869,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extension_import_and_fork_commands_stay_not_implemented() {
+    async fn extension_run_open_fork_and_cloudstream_commands_stay_not_implemented() {
         let server = build_test_server("extension-501");
         for command in [
             "extension_run",
@@ -1864,7 +1878,6 @@ mod tests {
             "browser_check_open",
             "browser_check_poll",
             "browser_check_cancel",
-            "aether_pack_import",
             "fork_registry_preview",
             "fork_registry_import",
             "cloudstream_preview",
@@ -2836,15 +2849,17 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
         assert_eq!(value["code"], serde_json::json!("VALIDATION"));
 
-        // Under the Aether cap the bound passes and the import action stays 501.
+        // Under the Aether cap the bound passes and the real parser answers.
+        // Extension error codes map to HTTP 500 with the typed code, the same
+        // as the other extension errors, so the code is the contract.
         let (status, value) =
             upload(&server, "alice", "aether", br#"{"sources":[]}"#.to_vec()).await;
         assert_eq!(
             status,
-            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected body: {value}"
         );
-        assert_eq!(value["code"], serde_json::json!("NOT_IMPLEMENTED"));
+        assert_eq!(value["code"], serde_json::json!("EXT_INVALID"));
 
         // A valid .mqx under the cap inspects through the raw route.
         let package = management_package(
@@ -2936,6 +2951,296 @@ mod tests {
         let (status, value) = invoke_json(&server, "alice", &path_and_data).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
         assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+    }
+
+    const AETHER_IMPORT_ID: &str = "app.marquee.aether-import-test";
+    const AETHER_CODE_SENTINEL: &str = "AETHER_CODE_SENTINEL";
+    const AETHER_CREDENTIAL_SENTINEL: &str = "AETHER_CREDENTIAL_SENTINEL";
+    /// A test-only Aether pack whose code would throw if the import ever ran
+    /// it, and whose code and referer carry leak sentinels.
+    const AETHER_IMPORT_TEST_PACK: &str = r#"{
+  "version": "1.0.0",
+  "sources": [{
+    "id": "app.marquee.aether-import-test",
+    "name": "Aether Import Test",
+    "version": "1.0.0",
+    "hosts": ["https://media.example.com"],
+    "code": "const marker = \"AETHER_CODE_SENTINEL\"; throw new Error(\"AETHER_IMPORT_RAN_CODE\"); globalThis.marquee = { \"pstream.resolve\": function () { return { streams: [{ url: \"https://media.example.com/film.mp4\", kind: \"mp4\", headers: { referer: \"AETHER_CREDENTIAL_SENTINEL\" } }], embeds: [] }; } };"
+  }]
+}"#;
+
+    #[tokio::test]
+    async fn aether_pack_import_is_owner_only_and_installs_disabled_in_the_owner_tenant() {
+        let server = build_test_server("aether-import-owner");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+
+        // A member cannot import, even through the bounded upload route.
+        let (status, value) = upload(
+            &server,
+            "bob",
+            "aether",
+            AETHER_IMPORT_TEST_PACK.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+
+        // The owner imports the uploaded pack. The throwing code proves the
+        // import parses and stores without executing package code.
+        let (status, result) = upload(
+            &server,
+            "alice",
+            "aether",
+            AETHER_IMPORT_TEST_PACK.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {result}");
+        assert_eq!(result["installed"], serde_json::json!([AETHER_IMPORT_ID]));
+        assert_eq!(result["dropped"], serde_json::json!(0));
+        assert_eq!(result["warnings"], serde_json::json!([]));
+
+        let text = serde_json::to_string(&result).expect("import json");
+        for forbidden in [
+            AETHER_CODE_SENTINEL,
+            AETHER_CREDENTIAL_SENTINEL,
+            "AETHER_IMPORT_RAN_CODE",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the import result leaked {forbidden}: {text}"
+            );
+        }
+        let lower = text.to_ascii_lowercase();
+        for pattern in [
+            "token",
+            "secret",
+            "authorization",
+            "bearer ",
+            "manifestjson",
+            "storage",
+        ] {
+            assert!(
+                !lower.contains(pattern),
+                "the import result matched {pattern}: {text}"
+            );
+        }
+
+        // The row is in the owner tenant, disabled, with server-assigned trust.
+        let read = r#"{"command":"extension_list","args":{}}"#;
+        let (status, list) = invoke_json(&server, "alice", read).await;
+        assert_eq!(status, StatusCode::OK);
+        let row = list
+            .as_array()
+            .expect("list")
+            .iter()
+            .find(|item| item["id"] == serde_json::json!(AETHER_IMPORT_ID))
+            .expect("imported row")
+            .clone();
+        assert_eq!(row["enabled"], serde_json::json!(false));
+        assert_eq!(row["trust"], serde_json::json!("community"));
+        assert_eq!(row["apiVersion"], serde_json::json!("1.1"));
+        assert!(row["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .contains(&serde_json::json!("pstream")));
+
+        // Another tenant cannot see it, and a cross-tenant log read is not found.
+        let (status, bob_list) = invoke_json(&server, "bob", read).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!bob_list
+            .as_array()
+            .expect("list")
+            .iter()
+            .any(|item| item["id"] == serde_json::json!(AETHER_IMPORT_ID)));
+        let logs_payload = serde_json::json!({
+            "command": "extension_logs",
+            "args": { "extensionId": AETHER_IMPORT_ID }
+        })
+        .to_string();
+        let (status, logs) = invoke_json(&server, "alice", &logs_payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {logs}");
+        assert!(logs
+            .as_array()
+            .expect("logs")
+            .iter()
+            .any(|entry| entry["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("disabled by default"))));
+        let (status, value) = invoke_json(&server, "bob", &logs_payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // Rows and logs bind the owner tenant only.
+        let (row_tenants, log_tenants) = server
+            .app
+            .db
+            .with_conn(|conn| {
+                let mut rows = conn
+                    .prepare("SELECT tenant_id FROM extensions WHERE id = ?1 ORDER BY tenant_id")?;
+                let row_tenants = rows
+                    .query_map([AETHER_IMPORT_ID], |row| row.get(0))?
+                    .collect::<Result<Vec<i64>, _>>()?;
+                let mut logs = conn.prepare(
+                    "SELECT DISTINCT tenant_id FROM extension_logs
+                      WHERE extension_id = ?1 ORDER BY tenant_id",
+                )?;
+                let log_tenants = logs
+                    .query_map([AETHER_IMPORT_ID], |row| row.get(0))?
+                    .collect::<Result<Vec<i64>, _>>()?;
+                Ok::<_, AppError>((row_tenants, log_tenants))
+            })
+            .expect("tenant rows");
+        assert_eq!(row_tenants, vec![alice]);
+        assert_eq!(log_tenants, vec![alice]);
+        assert_ne!(alice, bob);
+    }
+
+    #[tokio::test]
+    async fn aether_pack_import_url_refuses_a_local_path_and_bad_hosts() {
+        let server = build_test_server("aether-import-url");
+        let _alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+
+        let cases = [
+            (
+                serde_json::json!({ "source": r"C:\packs\pack.json" }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+            (
+                serde_json::json!({ "source": "/tmp/pack.json" }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+            (
+                serde_json::json!({ "source": "file:///tmp/pack.json" }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+            (
+                serde_json::json!({ "source": "http://packs.example.com/list.json" }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+            (
+                serde_json::json!({ "source": "https://user:secret@packs.example.com/list.json" }),
+                StatusCode::FORBIDDEN,
+                "EXT_DENIED",
+            ),
+            (
+                serde_json::json!({ "source": "https://packs.example.com:8443/list.json" }),
+                StatusCode::FORBIDDEN,
+                "EXT_DENIED",
+            ),
+            (
+                serde_json::json!({ "source": "https://localhost/list.json" }),
+                StatusCode::FORBIDDEN,
+                "EXT_DENIED",
+            ),
+            (
+                serde_json::json!({ "source": "https://192.168.50.20/list.json" }),
+                StatusCode::FORBIDDEN,
+                "EXT_DENIED",
+            ),
+            (
+                serde_json::json!({ "source": "https://netflix.com/list.json" }),
+                StatusCode::FORBIDDEN,
+                "EXT_DENIED",
+            ),
+            (
+                serde_json::json!({ "path": r"C:\packs\pack.json" }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+            (
+                serde_json::json!({
+                    "source": "https://packs.example.com/list.json",
+                    "path": r"C:\packs\pack.json"
+                }),
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+            ),
+        ];
+        for (args, expected_status, expected_code) in cases {
+            let payload =
+                serde_json::json!({ "command": "aether_pack_import", "args": args }).to_string();
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status, expected_status,
+                "{payload} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!(expected_code), "{payload}");
+        }
+
+        // A member is refused by the owner gate before any fetch starts.
+        let member_payload = serde_json::json!({
+            "command": "aether_pack_import",
+            "args": { "source": "https://packs.example.com/list.json" }
+        })
+        .to_string();
+        let (status, value) = invoke_json(&server, "bob", &member_payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+
+        // Every refusal wrote no extension row.
+        let count: i64 = server
+            .app
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM extensions WHERE id = ?1",
+                    [AETHER_IMPORT_ID],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("row count");
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn aether_pack_import_refuses_a_missing_or_reserved_subject() {
+        let server = build_test_server("aether-import-subject");
+        let payload = serde_json::json!({
+            "command": "aether_pack_import",
+            "args": { "source": "https://packs.example.com/list.json" }
+        })
+        .to_string();
+
+        // No front proxy proof at all.
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(payload.clone()))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            let (status, value) = invoke_json(&server, subject, &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+
+            // The upload route refuses the same subjects.
+            let (status, value) =
+                upload(&server, subject, "aether", br#"{"sources":[]}"#.to_vec()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused on upload: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
     }
 
     #[tokio::test]
