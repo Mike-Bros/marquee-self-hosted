@@ -21,7 +21,7 @@ use crate::ext::format::{decoder_for, playback_kind_for};
 use crate::ext::host::{self, ExtLogger, ExtStorage, HostLimits};
 use crate::ext::install::{self, ExtensionInspect, PendingStore};
 use crate::ext::manifest::{ExtensionOp, Manifest, StreamKind};
-use crate::ext::package::{parse_package, ExtPackage};
+use crate::ext::package::ExtPackage;
 use crate::ext::pstream::{tmdb_kind_for, validate_plan_input, validate_progress_input};
 use crate::ext::pstream::{PlanKeys, PstreamPlanInput, PstreamProgressInput};
 use crate::ext::pstream_proxy::{
@@ -531,18 +531,35 @@ impl ExtensionService {
             .await
     }
 
-    /// Inspect a file without running it. The bytes and manifest stay in the
-    /// pending store until the permission sheet's Install action or expiry.
-    pub async fn inspect(&self, path: String) -> AppResult<ExtensionInspect> {
-        let (bytes, package) = tokio::task::spawn_blocking(move || install::read_and_parse(&path))
-            .await
-            .map_err(|_| AppError::internal("The package reader stopped unexpectedly."))??;
+    /// Inspect uploaded package bytes without running them. The bytes and
+    /// manifest stay in the pending store, keyed by the verified subject, until
+    /// the permission sheet's Install action or expiry. No path is accepted and
+    /// no file is opened.
+    pub async fn inspect_upload(
+        &self,
+        scope: Scope,
+        subject: &str,
+        bytes: Vec<u8>,
+    ) -> AppResult<ExtensionInspect> {
+        if bytes.len() > crate::ext::package::MAX_ARCHIVE_BYTES {
+            return Err(AppError::extension_package_invalid(
+                "The package is larger than 4 MB.",
+            ));
+        }
+        let subject = subject.to_string();
+        let (bytes, package) = tokio::task::spawn_blocking(move || {
+            let package = install::parse_upload(&bytes)?;
+            Ok::<_, AppError>((bytes, package))
+        })
+        .await
+        .map_err(|_| AppError::internal("The package reader stopped unexpectedly."))??;
         let id = package.manifest.id.clone();
         let existing = self
             .db
-            .run(move |conn| db::extensions::get(conn, MAINTENANCE_TENANT_ID, &id))
+            .run(move |conn| crate::db::scoped::extension_get(conn, scope, &id))
             .await?;
         let token = self.pending.insert(
+            &subject,
             bytes.clone(),
             package.manifest.clone(),
             package.code_sha256(),
@@ -550,15 +567,20 @@ impl ExtensionService {
         install::build_inspect(token, &bytes, &package, existing.as_ref())
     }
 
-    /// Install only from the reviewed pending bytes. Consent is explicit and a
-    /// missing or expired token is a typed error.
-    pub async fn install(&self, token: String, consent: bool) -> AppResult<ExtensionInfo> {
+    /// Install only from the reviewed pending bytes of this subject. Consent is
+    /// explicit and a missing, expired or other-subject token is a typed error.
+    pub async fn install_scoped(
+        &self,
+        scope: Scope,
+        subject: &str,
+        token: String,
+        consent: bool,
+    ) -> AppResult<ExtensionInfo> {
         if !consent {
             return Err(AppError::extension_consent_required());
         }
-        let pending = self.pending.take(&token)?;
-        let package = parse_package(&pending.bytes)
-            .map_err(|error| AppError::extension_package_invalid(error.message))?;
+        let pending = self.pending.take(subject, &token)?;
+        let package = install::parse_upload(&pending.bytes)?;
         if package.manifest.id != pending.manifest.id
             || package.code_sha256() != pending.code_sha256
         {
@@ -568,9 +590,9 @@ impl ExtensionService {
         }
         self.db
             .run(move |conn| {
-                let row = db::extensions::install_community(
+                let row = crate::db::scoped::extension_install_community(
                     conn,
-                    MAINTENANCE_TENANT_ID,
+                    scope,
                     &package.manifest,
                     &package.code,
                     &package.code_sha256(),
@@ -580,11 +602,11 @@ impl ExtensionService {
             .await
     }
 
-    pub async fn remove(&self, extension_id: String) -> AppResult<()> {
+    pub async fn remove_scoped(&self, scope: Scope, extension_id: String) -> AppResult<()> {
         self.db
             .run({
                 let id = extension_id.clone();
-                move |conn| db::extensions::remove_community(conn, MAINTENANCE_TENANT_ID, &id)
+                move |conn| crate::db::scoped::extension_remove_community(conn, scope, &id)
             })
             .await?;
         // A removed package must never keep serving cached probe results.
@@ -830,31 +852,32 @@ impl ExtensionService {
         })
     }
 
-    pub async fn toggle(&self, extension_id: String, enabled: bool) -> AppResult<ExtensionInfo> {
+    pub async fn toggle_scoped(
+        &self,
+        scope: Scope,
+        extension_id: String,
+        enabled: bool,
+    ) -> AppResult<ExtensionInfo> {
         self.db
             .run(move |conn| {
-                if db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?.is_none() {
-                    return Err(AppError::not_found("That extension is not installed."));
-                }
-                db::extensions::set_enabled(conn, MAINTENANCE_TENANT_ID, &extension_id, enabled)?;
-                let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
-                    .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                let row =
+                    crate::db::scoped::extension_set_enabled(conn, scope, &extension_id, enabled)?;
                 Ok(info_from_row(&row))
             })
             .await
     }
 
-    pub async fn logs(
+    pub async fn logs_scoped(
         &self,
+        scope: Scope,
         extension_id: String,
         limit: Option<u32>,
     ) -> AppResult<Vec<ExtensionLogEntry>> {
         self.db
             .run(move |conn| {
-                ensure_exists(conn, &extension_id)?;
-                let rows = db::extensions::list_logs(
+                let rows = crate::db::scoped::extension_list_logs(
                     conn,
-                    MAINTENANCE_TENANT_ID,
+                    scope,
                     &extension_id,
                     limit.unwrap_or(50),
                 )?;
@@ -865,18 +888,23 @@ impl ExtensionService {
 
     /// Health is a status probe. A runtime failure is recorded and returned as
     /// `ok: false` so the page can show the last result; an unknown, disabled
-    /// or untrusted package is still a typed command error.
-    pub async fn health(&self, extension_id: String) -> AppResult<ExtensionHealth> {
+    /// or untrusted package is still a typed command error. Package, storage,
+    /// logs and the recorded result all bind the caller's tenant.
+    pub async fn health_scoped(
+        &self,
+        scope: Scope,
+        extension_id: String,
+    ) -> AppResult<ExtensionHealth> {
         let id = extension_id.clone();
         let permit = self
             .calls
             .acquire()
             .await
             .map_err(|_| AppError::internal("The extension host is unavailable."))?;
-        let lock = self.extension_lock(Scope::maintenance(), &id).await;
+        let lock = self.extension_lock(scope, &id).await;
         let _guard = lock.lock().await;
         let db = self.db.clone();
-        let result = tokio::task::spawn_blocking(move || health_blocking(&db, &id))
+        let result = tokio::task::spawn_blocking(move || health_blocking(&db, scope, &id))
             .await
             .map_err(|_| AppError::internal("The extension worker stopped unexpectedly."));
         drop(permit);
@@ -2384,13 +2412,6 @@ fn log_from_row(row: ExtensionLogRow) -> ExtensionLogEntry {
     }
 }
 
-fn ensure_exists(conn: &rusqlite::Connection, id: &str) -> AppResult<()> {
-    if db::extensions::get(conn, MAINTENANCE_TENANT_ID, id)?.is_none() {
-        return Err(AppError::not_found("That extension is not installed."));
-    }
-    Ok(())
-}
-
 fn load_package(db: &Db, scope: Scope, id: &str) -> AppResult<ExtPackage> {
     let row = db
         .with_conn(|conn| crate::db::scoped::extension_get(conn, scope, id))?
@@ -2416,8 +2437,7 @@ fn load_package(db: &Db, scope: Scope, id: &str) -> AppResult<ExtPackage> {
     })
 }
 
-fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
-    let scope = Scope::maintenance();
+fn health_blocking(db: &Db, scope: Scope, id: &str) -> AppResult<ExtensionHealth> {
     let package = load_package(db, scope, id)?;
     let storage = Arc::new(DbStorage {
         db: db.clone(),
@@ -2444,7 +2464,7 @@ fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
         Ok(output) => {
             let (ok, message) = result::validate_health_value(&output.value);
             let _ = db.with_conn(|conn| {
-                db::extensions::record_health(conn, MAINTENANCE_TENANT_ID, id, ok, &message)
+                crate::db::scoped::extension_record_health(conn, scope, id, ok, &message)
             });
             ExtensionHealth {
                 extension_id: id.to_string(),
@@ -2457,7 +2477,7 @@ fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
         Err(error) => {
             let message = error.message.clone();
             let _ = db.with_conn(|conn| {
-                db::extensions::record_health(conn, MAINTENANCE_TENANT_ID, id, false, &message)
+                crate::db::scoped::extension_record_health(conn, scope, id, false, &message)
             });
             ExtensionHealth {
                 extension_id: id.to_string(),
@@ -2634,39 +2654,30 @@ impl ExtLogger for DbLogger {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::ext::builtin;
     use crate::ext::manifest::{valid_manifest, Capability};
     use crate::ext::package::fixtures::package_zip;
+    use crate::ext::package::parse_package;
     use crate::player::PlaybackFormatHint;
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    const TEST_SUBJECT: &str = "test.subject";
 
     struct TempPackage {
-        path: PathBuf,
+        bytes: Vec<u8>,
     }
 
     impl TempPackage {
         fn new(bytes: &[u8]) -> Self {
-            let dir = std::env::temp_dir().join("marquee-ext-tests");
-            std::fs::create_dir_all(&dir).expect("temp dir");
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("package-{seq}.mqx"));
-            std::fs::write(&path, bytes).expect("write package");
-            Self { path }
+            Self {
+                bytes: bytes.to_vec(),
+            }
         }
 
-        fn path_string(&self) -> String {
-            self.path.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempPackage {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+        fn bytes(&self) -> Vec<u8> {
+            self.bytes.clone()
         }
     }
 
@@ -2753,9 +2764,12 @@ globalThis.marquee = {
     }
 
     async fn install_current(service: &ExtensionService, file: &TempPackage) -> ExtensionInfo {
-        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, file.bytes())
+            .await
+            .expect("inspect");
         service
-            .install(inspection.token, true)
+            .install_scoped(Scope::maintenance(), TEST_SUBJECT, inspection.token, true)
             .await
             .expect("install")
     }
@@ -2764,7 +2778,10 @@ globalThis.marquee = {
     async fn inspect_summarizes_a_valid_package_without_running_it() {
         let service = service();
         let file = TempPackage::new(&community_zip());
-        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, file.bytes())
+            .await
+            .expect("inspect");
         assert_eq!(inspection.id, "app.marquee.community-test");
         assert_eq!(inspection.trust, "community");
         assert_eq!(inspection.legal_kind, "public-domain");
@@ -2783,7 +2800,11 @@ globalThis.marquee = {
         assert_eq!(service.list().await.expect("list").len(), 1);
         assert_eq!(
             service
-                .logs("app.marquee.community-test".to_string(), None)
+                .logs_scoped(
+                    Scope::maintenance(),
+                    "app.marquee.community-test".to_string(),
+                    None
+                )
                 .await
                 .expect_err("not installed")
                 .code
@@ -2793,33 +2814,20 @@ globalThis.marquee = {
     }
 
     #[tokio::test]
-    async fn inspect_rejects_bad_files_and_keeps_the_path_out_of_the_error() {
+    async fn inspect_rejects_bad_bytes_without_a_path() {
         let service = service();
         let not_zip = TempPackage::new(b"not a zip");
         let error = service
-            .inspect(not_zip.path_string())
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, not_zip.bytes())
             .await
             .expect_err("bad zip");
         assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
-        assert!(!error.message.contains(&not_zip.path_string()));
 
-        let wrong_extension = TempPackage::new(&community_zip());
-        let renamed = wrong_extension.path.with_extension("zip");
-        std::fs::write(&renamed, community_zip()).expect("rename copy");
+        let empty = TempPackage::new(b"");
         let error = service
-            .inspect(renamed.to_string_lossy().into_owned())
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, empty.bytes())
             .await
-            .expect_err("wrong extension");
-        assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
-        let _ = std::fs::remove_file(renamed);
-
-        let missing = std::env::temp_dir()
-            .join("marquee-ext-tests")
-            .join("does-not-exist.mqx");
-        let error = service
-            .inspect(missing.to_string_lossy().into_owned())
-            .await
-            .expect_err("missing");
+            .expect_err("empty");
         assert_eq!(error.code.as_str(), "EXT_PACKAGE_INVALID");
     }
 
@@ -2827,21 +2835,34 @@ globalThis.marquee = {
     async fn install_needs_consent_and_a_live_token() {
         let service = service();
         let file = TempPackage::new(&community_zip());
-        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, file.bytes())
+            .await
+            .expect("inspect");
         let error = service
-            .install(inspection.token.clone(), false)
+            .install_scoped(
+                Scope::maintenance(),
+                TEST_SUBJECT,
+                inspection.token.clone(),
+                false,
+            )
             .await
             .expect_err("no consent");
         assert_eq!(error.code.as_str(), "EXT_CONSENT_REQUIRED");
         let installed = service
-            .install(inspection.token, true)
+            .install_scoped(Scope::maintenance(), TEST_SUBJECT, inspection.token, true)
             .await
             .expect("install after consent");
         assert!(installed.enabled);
         assert_eq!(installed.source, "sideload");
 
         let error = service
-            .install("missing-token".to_string(), true)
+            .install_scoped(
+                Scope::maintenance(),
+                TEST_SUBJECT,
+                "missing-token".to_string(),
+                true,
+            )
             .await
             .expect_err("unknown token");
         assert_eq!(error.code.as_str(), "EXT_PENDING_EXPIRED");
@@ -2856,14 +2877,33 @@ globalThis.marquee = {
             std::time::Duration::ZERO,
         );
         let expired = expired_service
-            .inspect(file.path_string())
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, file.bytes())
             .await
             .expect("inspect");
         let error = expired_service
-            .install(expired.token, true)
+            .install_scoped(Scope::maintenance(), TEST_SUBJECT, expired.token, true)
             .await
             .expect_err("expired");
         assert_eq!(error.code.as_str(), "EXT_PENDING_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn pending_tokens_cannot_cross_subjects() {
+        let service = service();
+        let file = TempPackage::new(&community_zip());
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), "alice", file.bytes())
+            .await
+            .expect("inspect");
+        let error = service
+            .install_scoped(Scope::maintenance(), "bob", inspection.token.clone(), true)
+            .await
+            .expect_err("cross subject");
+        assert_eq!(error.code.as_str(), "EXT_PENDING_EXPIRED");
+        service
+            .install_scoped(Scope::maintenance(), "alice", inspection.token, true)
+            .await
+            .expect("the owner can still install");
     }
 
     #[tokio::test]
@@ -2874,20 +2914,23 @@ globalThis.marquee = {
         manifest.name = "Fake Public Domain".to_string();
         let zip = package_zip(&manifest, COMMUNITY_CODE, &[]);
         let file = TempPackage::new(&zip);
-        let inspection = service.inspect(file.path_string()).await.expect("inspect");
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, file.bytes())
+            .await
+            .expect("inspect");
         assert_eq!(
             inspection.existing_id.as_deref(),
             Some(builtin::PUBLIC_DOMAIN_ID)
         );
         assert_eq!(inspection.existing_trust.as_deref(), Some("builtin"));
         let error = service
-            .install(inspection.token, true)
+            .install_scoped(Scope::maintenance(), TEST_SUBJECT, inspection.token, true)
             .await
             .expect_err("builtin");
         assert_eq!(error.code.as_str(), "EXT_ALREADY_BUILTIN");
 
         let error = service
-            .remove(builtin::PUBLIC_DOMAIN_ID.to_string())
+            .remove_scoped(Scope::maintenance(), builtin::PUBLIC_DOMAIN_ID.to_string())
             .await
             .expect_err("builtin remove");
         assert_eq!(error.code.as_str(), "EXT_ALREADY_BUILTIN");
@@ -2916,7 +2959,7 @@ globalThis.marquee = {
             })
             .expect("storage");
         service
-            .toggle(installed.id.clone(), false)
+            .toggle_scoped(Scope::maintenance(), installed.id.clone(), false)
             .await
             .expect("disable");
 
@@ -2930,7 +2973,10 @@ globalThis.marquee = {
         ];
         let next_zip = package_zip(&next_manifest, &format!("{COMMUNITY_CODE}\n// v1.1\n"), &[]);
         let next = TempPackage::new(&next_zip);
-        let inspection = service.inspect(next.path_string()).await.expect("inspect");
+        let inspection = service
+            .inspect_upload(Scope::maintenance(), TEST_SUBJECT, next.bytes())
+            .await
+            .expect("inspect");
         let update = inspection.update.expect("update diff");
         assert_eq!(update.previous_version, "1.0.0");
         assert_eq!(update.next_version, "1.1.0");
@@ -2945,7 +2991,7 @@ globalThis.marquee = {
         assert!(update.code_changed);
 
         let updated = service
-            .install(inspection.token, true)
+            .install_scoped(Scope::maintenance(), TEST_SUBJECT, inspection.token, true)
             .await
             .expect("update");
         assert_eq!(updated.version, "1.1.0");
@@ -2980,7 +3026,7 @@ globalThis.marquee = {
             .expect("storage");
 
         let disabled = service
-            .toggle(installed.id.clone(), false)
+            .toggle_scoped(Scope::maintenance(), installed.id.clone(), false)
             .await
             .expect("disable");
         assert!(!disabled.enabled);
@@ -2991,12 +3037,15 @@ globalThis.marquee = {
         assert_eq!(error.code.as_str(), "EXT_DISABLED");
 
         let enabled = service
-            .toggle(installed.id.clone(), true)
+            .toggle_scoped(Scope::maintenance(), installed.id.clone(), true)
             .await
             .expect("enable");
         assert!(enabled.enabled);
 
-        service.remove(installed.id.clone()).await.expect("remove");
+        service
+            .remove_scoped(Scope::maintenance(), installed.id.clone())
+            .await
+            .expect("remove");
         assert_eq!(service.list().await.expect("list").len(), 1);
         let leftovers: i64 = service
             .db
@@ -3012,7 +3061,7 @@ globalThis.marquee = {
             .expect("cascade counts");
         assert_eq!(leftovers, 0);
         let error = service
-            .logs(installed.id.clone(), None)
+            .logs_scoped(Scope::maintenance(), installed.id.clone(), None)
             .await
             .expect_err("removed");
         assert_eq!(error.code.as_str(), "NOT_FOUND");
@@ -3069,7 +3118,10 @@ globalThis.marquee = {
             .expect("stream");
         assert_eq!(stream.stream.expect("stream").kind.as_str(), "mp4");
 
-        let health = service.health(installed.id.clone()).await.expect("health");
+        let health = service
+            .health_scoped(Scope::maintenance(), installed.id.clone())
+            .await
+            .expect("health");
         assert!(health.ok);
         let list = service.list().await.expect("list");
         let row = list
@@ -3268,7 +3320,7 @@ globalThis.marquee = {
     async fn health_is_recorded_and_catalog_is_validated() {
         let service = service();
         let health = service
-            .health(builtin::PUBLIC_DOMAIN_ID.to_string())
+            .health_scoped(Scope::maintenance(), builtin::PUBLIC_DOMAIN_ID.to_string())
             .await
             .expect("health");
         assert!(health.ok);
@@ -3291,7 +3343,11 @@ globalThis.marquee = {
         assert!(last.ok);
 
         let logs = service
-            .logs(builtin::PUBLIC_DOMAIN_ID.to_string(), Some(50))
+            .logs_scoped(
+                Scope::maintenance(),
+                builtin::PUBLIC_DOMAIN_ID.to_string(),
+                Some(50),
+            )
             .await
             .expect("logs");
         assert!(logs
@@ -4647,7 +4703,7 @@ globalThis.marquee = {
         assert_eq!(run.dropped, 2);
         assert!(run.pstreams[0].needs_proxy);
         let logs = service
-            .logs(installed.id.clone(), Some(50))
+            .logs_scoped(Scope::maintenance(), installed.id.clone(), Some(50))
             .await
             .expect("logs");
         assert!(logs
@@ -4829,7 +4885,11 @@ globalThis.marquee = {
             .expect_err("disabled");
         assert_eq!(run.code.as_str(), "EXT_DISABLED");
         service
-            .toggle("app.marquee.aether-example".to_string(), true)
+            .toggle_scoped(
+                Scope::maintenance(),
+                "app.marquee.aether-example".to_string(),
+                true,
+            )
             .await
             .expect("enable");
         let run = service
@@ -5513,7 +5573,7 @@ globalThis.marquee = {
         let file = TempPackage::new(&package_zip(&pstream_manifest(), PSTREAM_CODE, &[]));
         let installed = install_current(&service, &file).await;
         service
-            .toggle(installed.id.clone(), false)
+            .toggle_scoped(Scope::maintenance(), installed.id.clone(), false)
             .await
             .expect("disable");
         let error = service

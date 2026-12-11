@@ -11,6 +11,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+
 use crate::db::catalog;
 use crate::db::now_secs;
 use crate::db::scoped::{self, Scope};
@@ -23,8 +26,9 @@ use crate::domain::{
     TitleDetail, TitleDetailInput, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
+use crate::ext::install::ExtensionInspect;
 use crate::ext::pstream::PstreamPlanInput;
-use crate::ext::service::ExtensionInfo;
+use crate::ext::service::{ExtensionHealth, ExtensionInfo, ExtensionLogEntry};
 use crate::player::PlaybackPlan;
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
@@ -79,6 +83,12 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "player_native_close" => to_value(player_native_close(state, &subject, &args).await?),
         "extension_list" => to_value(extension_list(state, scope).await?),
         "extension_plan" => to_value(extension_plan(state, scope, &subject, &args).await?),
+        "extension_inspect" => to_value(extension_inspect(state, scope, &subject, &args).await?),
+        "extension_install" => to_value(extension_install(state, scope, &subject, &args).await?),
+        "extension_remove" => to_value(extension_remove(state, scope, &args).await?),
+        "extension_toggle" => to_value(extension_toggle(state, scope, &args).await?),
+        "extension_health" => to_value(extension_health(state, scope, &args).await?),
+        "extension_logs" => to_value(extension_logs(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -945,4 +955,154 @@ async fn extension_plan(
         .await?;
     state.native.prepare_plan(subject, &mut plan)?;
     Ok(plan)
+}
+
+/// Strict argument shapes for the extension management commands. Unknown
+/// fields are refused, so a browser cannot smuggle a local path, a tenant id or
+/// a trust level into a request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionInspectArgs {
+    /// Base64 of the uploaded package bytes. The decoded bytes are capped by
+    /// the package reader; a filesystem path is never part of this shape.
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionInstallArgs {
+    token: String,
+    #[serde(default)]
+    consent: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionTargetArgs {
+    extension_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionToggleArgs {
+    extension_id: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExtensionLogsArgs {
+    extension_id: String,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+fn strict_input<T>(args: &Value) -> AppResult<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(args.clone()).map_err(|_| {
+        AppError::validation(
+            "The extension arguments are invalid. Only the documented fields are accepted.",
+        )
+    })
+}
+
+fn extension_id_arg(raw: &str) -> AppResult<String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(AppError::validation("That extension id is not valid."));
+    }
+    Ok(id.to_string())
+}
+
+/// Install and remove are owner-only. The role comes from users.role for the
+/// resolved scope, never from the request.
+async fn require_owner(state: &AppState, scope: Scope) -> AppResult<()> {
+    let owner = state
+        .db
+        .run(move |conn| scoped::user_is_owner(conn, scope))
+        .await?;
+    if !owner {
+        return Err(AppError::extension_denied(
+            "Only the install owner can install or remove extensions.",
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect an uploaded .mqx without running it. The bytes arrive base64 encoded
+/// in the command body; the decoded bytes are capped at 4 MB and parsed by the
+/// same in-memory package reader as every other path. A `path` field is not
+/// part of the accepted shape and is refused as an unknown field.
+async fn extension_inspect(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<ExtensionInspect> {
+    let input: ExtensionInspectArgs = strict_input(args)?;
+    let bytes = BASE64
+        .decode(input.data.as_bytes())
+        .map_err(|_| AppError::validation("The package upload is not valid base64."))?;
+    state.extensions.inspect_upload(scope, subject, bytes).await
+}
+
+async fn extension_install(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<ExtensionInfo> {
+    let input: ExtensionInstallArgs = strict_input(args)?;
+    require_owner(state, scope).await?;
+    state
+        .extensions
+        .install_scoped(scope, subject, input.token, input.consent)
+        .await
+}
+
+async fn extension_remove(state: &AppState, scope: Scope, args: &Value) -> AppResult<()> {
+    let input: ExtensionTargetArgs = strict_input(args)?;
+    require_owner(state, scope).await?;
+    state
+        .extensions
+        .remove_scoped(scope, extension_id_arg(&input.extension_id)?)
+        .await
+}
+
+async fn extension_toggle(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<ExtensionInfo> {
+    let input: ExtensionToggleArgs = strict_input(args)?;
+    state
+        .extensions
+        .toggle_scoped(scope, extension_id_arg(&input.extension_id)?, input.enabled)
+        .await
+}
+
+async fn extension_health(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<ExtensionHealth> {
+    let input: ExtensionTargetArgs = strict_input(args)?;
+    state
+        .extensions
+        .health_scoped(scope, extension_id_arg(&input.extension_id)?)
+        .await
+}
+
+async fn extension_logs(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<Vec<ExtensionLogEntry>> {
+    let input: ExtensionLogsArgs = strict_input(args)?;
+    state
+        .extensions
+        .logs_scoped(scope, extension_id_arg(&input.extension_id)?, input.limit)
+        .await
 }

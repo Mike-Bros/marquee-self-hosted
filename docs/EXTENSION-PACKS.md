@@ -155,3 +155,34 @@ If strict decision 3 were later read to include `sourcePage`, a sibling-only fix
 One small accepted change was not called out in the slice report: `peek_fetch` now reads the entry URL and stored headers directly instead of through the loopback, with redirect none and the 16-hex id check retained. One ordering nuance: on the loopback door, a token query with an unknown id now answers 404 instead of 400, which is not a weakening.
 
 Nothing needs to change on the desktop end.
+
+## Phase 3a: extension management and bounded upload
+
+Status as of 2026-12-11. This is the Phase 3a slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). All five decisions were accepted. Decision 1 is owner-only install, remove and imports, while members list, toggle and play. Decision 4 is a bounded upload plus a validated https URL import with no browser filesystem path. Phase 1a is committed at e9b8492, Phase 1b at 60b6085 and Phase 2a at dc69056. A SubQ worker implemented Phase 3a in five Rust files and Muse Ember reviewed and accepted it for writeback and local commit with no fix required.
+
+### Code changes
+
+- Six new dispatch arms in `src-tauri/src/server/dispatch.rs`: `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. Every other extension, verify, progress, import, fork and CloudStream command still answers the structured `NOT_IMPLEMENTED` error with HTTP 501.
+- `extension_install` and `extension_remove` are owner-only. The role is read from `users.role` for the resolved scope user id, never from a header or request body. Remove takes no subject argument because identity and role are resolved before dispatch. Members may toggle, read health and read logs.
+- Pending packages are keyed by `(subject, token)` with a five minute TTL and a per-subject cap of 8. A token presented by another subject is refused and is not consumed, so its owner can still use it.
+- A bounded raw upload route `POST /api/extensions/upload/{kind}` accepts raw bytes only, with a 4 MB cap for `.mqx` and a 5 MB cap for an Aether pack shape. The JSON invoke body is limited to 1 MB. An Aether body under the cap still answers 501 because the import action is not in this slice.
+- `extension_inspect` accepts only base64 `data` with `deny_unknown_fields`, so a `path` field is refused. It parses the bytes through the in-memory package reader without running package code.
+- Install, get, set_enabled, remove, storage and logs go through the Phase 1b tenant scoped db layer. Consent is kept and a missing consent answers `EXT_CONSENT_REQUIRED`. A built-in id cannot be installed, trust is assigned by the server, a same-id install reports the update diff, and logs stay redacted.
+- The same-origin extension stream route and native playback were not changed. No loopback listener was added, and `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` were not touched.
+
+### Gate and verification
+
+Reviewer gate on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 606 passed, 0 failed, 3 ignored, `git diff --check` clean.
+
+This writeback session re-ran `cargo fmt --all -- --check` (exit 0), `cargo clippy --all-targets -- -D warnings` (exit 0), `cargo test` (606 passed, 0 failed, 3 ignored) and `git diff --check` (clean) on the same working tree.
+
+### Honest limits and residuals
+
+- No live browser run, no real package run through a real front proxy, and no real movie played through an extension.
+- The validated https Aether URL import is not in this slice. Only the bounded upload route exists, and an Aether body under the cap answers 501.
+- The pending store cap is per subject instead of global, so total pending bytes are no longer globally bounded across many subjects. The five minute TTL still applies.
+- Extension error codes such as `EXT_CONSENT_REQUIRED` and `EXT_PENDING_EXPIRED` still map to HTTP 500 with the correct typed code, so clients key on the code.
+- The 1 MB invoke cap means a base64 `.mqx` over roughly 750 KB of raw bytes must use the raw upload route.
+- Smaller coverage gaps were closed by code inspection rather than separate tests, including a smuggled role or `tenantId` in remove args and a cross-tenant inspect diff.
+
+If the desktop core is ever resynced from this codebase, the sibling path based inspect, install, remove, toggle, health and logs service methods were renamed to scoped upload based replacements. No desktop edit is made now.

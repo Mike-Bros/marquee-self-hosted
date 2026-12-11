@@ -17,9 +17,45 @@ use axum::{Json, Router};
 
 use crate::db::scoped;
 use crate::error::{AppError, ErrorCode};
+use crate::ext::aether::MAX_PACK_BYTES;
+use crate::ext::package::MAX_ARCHIVE_BYTES;
 use crate::state::AppState;
 use dispatch::InvokeRequest;
 use front_proxy::{require_front_proxy, FrontProxyConfig, RemoteUser};
+
+/// A JSON command body is small. The bounded upload route is the only place a
+/// large package body is accepted, so the invoke limit stays modest while the
+/// exact package caps are enforced by the upload route and the package reader.
+const INVOKE_BODY_LIMIT: usize = 1024 * 1024;
+
+/// The two package shapes the upload transport knows. Each has its own cap;
+/// the bytes are never written to disk and no path is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadKind {
+    Mqx,
+    Aether,
+}
+
+impl UploadKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "mqx" => Some(Self::Mqx),
+            "aether" => Some(Self::Aether),
+            _ => None,
+        }
+    }
+
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Mqx => MAX_ARCHIVE_BYTES,
+            Self::Aether => MAX_PACK_BYTES as usize,
+        }
+    }
+
+    fn megabytes(self) -> usize {
+        self.max_bytes() / (1024 * 1024)
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -30,6 +66,10 @@ pub struct ServerState {
 pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
     let protected = Router::new()
         .route("/api/invoke", post(invoke_handler))
+        .route(
+            "/api/extensions/upload/{kind}",
+            post(extension_upload_handler),
+        )
         .route("/healthz", get(healthz))
         .route("/media", any(media_proxy::media_handler))
         .route("/media/{server_id}", any(media_proxy::media_handler))
@@ -70,6 +110,7 @@ pub(super) fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
         ErrorCode::NotImplemented => StatusCode::NOT_IMPLEMENTED,
         ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+        ErrorCode::ExtensionDenied => StatusCode::FORBIDDEN,
         ErrorCode::DbBusy => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -85,11 +126,11 @@ async fn invoke_handler(
     Extension(subject): Extension<RemoteUser>,
     request: Request,
 ) -> Response {
-    let bytes = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+    let bytes = match axum::body::to_bytes(request.into_body(), INVOKE_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return error_response(AppError::validation(
-                "The invoke request body could not be read.",
+                "The invoke request body could not be read or is too large.",
             ));
         }
     };
@@ -107,6 +148,56 @@ async fn invoke_handler(
     match dispatch::dispatch(&state.app, &subject.0, parsed).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => error_response(error),
+    }
+}
+
+/// The bounded package upload route. It accepts raw bytes only: .mqx inspects
+/// through the in-memory package reader at 4 MB, and an Aether pack shape is
+/// bounded at 5 MB while the import action itself stays not implemented in
+/// this slice. No local path is ever accepted from the browser and no bytes are
+/// written to disk.
+async fn extension_upload_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(subject): Extension<RemoteUser>,
+    AxumPath(kind): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let Some(kind) = UploadKind::parse(&kind) else {
+        return error_response(AppError::not_found("That upload kind does not exist."));
+    };
+    let subject = subject.0;
+    let subject_for_scope = subject.clone();
+    let scope = match state
+        .app
+        .db
+        .run(move |conn| scoped::resolve_or_claim(conn, &subject_for_scope))
+        .await
+    {
+        Ok(scope) => scope,
+        Err(error) => return error_response(error),
+    };
+    let bytes = match axum::body::to_bytes(request.into_body(), kind.max_bytes()).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(AppError::validation(format!(
+                "The upload must be a readable body of at most {} MB.",
+                kind.megabytes()
+            )));
+        }
+    };
+    match kind {
+        UploadKind::Mqx => {
+            match state
+                .app
+                .extensions
+                .inspect_upload(scope, &subject, bytes.to_vec())
+                .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err(error) => error_response(error),
+            }
+        }
+        UploadKind::Aether => error_response(AppError::not_implemented()),
     }
 }
 
@@ -1662,15 +1753,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extension_management_import_and_fork_commands_stay_not_implemented() {
+    async fn extension_import_and_fork_commands_stay_not_implemented() {
         let server = build_test_server("extension-501");
         for command in [
-            "extension_inspect",
-            "extension_install",
-            "extension_remove",
-            "extension_toggle",
-            "extension_health",
-            "extension_logs",
+            "extension_run",
+            "extension_open",
             "extension_verify",
             "extension_progress_set",
             "aether_pack_import",
@@ -1933,5 +2020,478 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(upstream.requests().len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Extension management over the web surface.
+    // -----------------------------------------------------------------------
+
+    fn management_package(id: &str, name: &str, version: &str, code: &str) -> Vec<u8> {
+        let mut manifest = crate::ext::manifest::valid_manifest();
+        manifest.id = id.to_string();
+        manifest.name = name.to_string();
+        manifest.version = version.to_string();
+        crate::ext::package::fixtures::package_zip(&manifest, code, &[])
+    }
+
+    fn extension_inspect_payload(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        serde_json::json!({ "command": "extension_inspect", "args": { "data": data } }).to_string()
+    }
+
+    fn extension_install_payload(token: &str, consent: bool) -> String {
+        serde_json::json!({
+            "command": "extension_install",
+            "args": { "token": token, "consent": consent }
+        })
+        .to_string()
+    }
+
+    async fn upload(
+        server: &TestServer,
+        subject: &str,
+        kind: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("/api/extensions/upload/{kind}"))
+            .header(front_proxy::PROOF_HEADER, TEST_PROOF)
+            .header(front_proxy::REMOTE_USER_HEADER, subject)
+            .body(TestBody::from(body))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let text = body_text(response).await;
+        let value =
+            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn extension_management_commands_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("extension-management-subject");
+        let package = management_package(
+            "test.subject.pack",
+            "Subject Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let commands = [
+            extension_inspect_payload(&package),
+            extension_install_payload("token", true),
+            r#"{"command":"extension_remove","args":{"extensionId":"app.marquee.public-domain"}}"#
+                .to_string(),
+            r#"{"command":"extension_toggle","args":{"extensionId":"app.marquee.public-domain","enabled":false}}"#
+                .to_string(),
+            r#"{"command":"extension_health","args":{"extensionId":"app.marquee.public-domain"}}"#
+                .to_string(),
+            r#"{"command":"extension_logs","args":{"extensionId":"app.marquee.public-domain"}}"#
+                .to_string(),
+        ];
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            for payload in &commands {
+                let (status, value) = invoke_json(&server, subject, payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused for {payload}: {value}"
+                );
+                assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+            }
+            let (status, value) = upload(&server, subject, "mqx", package.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "subject {subject:?} must be refused for the upload route: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+        }
+
+        // No proof at all is refused by the front proxy middleware.
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/extensions/upload/mqx")
+            .body(TestBody::from(package))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn owner_installs_and_removes_while_members_toggle_and_read() {
+        let server = build_test_server("extension-owner");
+        let _alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        let package = management_package(
+            "test.owner.pack",
+            "Owner Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+
+        let (status, inspection) =
+            invoke_json(&server, "alice", &extension_inspect_payload(&package)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        assert_eq!(inspection["trust"], serde_json::json!("community"));
+        assert!(inspection.get("path").is_none(), "no path is returned");
+        let token = inspection["token"].as_str().expect("token").to_string();
+
+        // A member cannot install, even with a token they can see.
+        let (status, value) =
+            invoke_json(&server, "bob", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+
+        // The owner installs with consent.
+        let (status, installed) =
+            invoke_json(&server, "alice", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {installed}");
+        assert_eq!(installed["id"], serde_json::json!("test.owner.pack"));
+        assert_eq!(installed["trust"], serde_json::json!("community"));
+
+        // A same-id upload reports an update diff before it replaces the row.
+        let next = management_package(
+            "test.owner.pack",
+            "Owner Pack",
+            "1.1.0",
+            "globalThis.marquee = { catalog: {} };",
+        );
+        let (status, inspection) =
+            invoke_json(&server, "alice", &extension_inspect_payload(&next)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        let update = inspection["update"].clone();
+        assert_eq!(update["previousVersion"], serde_json::json!("1.0.0"));
+        assert_eq!(update["nextVersion"], serde_json::json!("1.1.0"));
+        assert_eq!(update["codeChanged"], serde_json::json!(true));
+        let token = inspection["token"].as_str().expect("token").to_string();
+        let (status, updated) =
+            invoke_json(&server, "alice", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {updated}");
+        assert_eq!(updated["version"], serde_json::json!("1.1.0"));
+
+        // A member may toggle and read their own copy of the built-in.
+        let toggle = r#"{"command":"extension_toggle","args":{"extensionId":"app.marquee.public-domain","enabled":false}}"#;
+        let (status, toggled) = invoke_json(&server, "bob", toggle).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {toggled}");
+        assert_eq!(toggled["enabled"], serde_json::json!(false));
+        let read = r#"{"command":"extension_list","args":{}}"#;
+        let (status, list) = invoke_json(&server, "bob", read).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.as_array().expect("list").iter().any(|item| {
+            item["id"] == serde_json::json!("app.marquee.public-domain")
+                && item["enabled"] == serde_json::json!(false)
+        }));
+        let enable = r#"{"command":"extension_toggle","args":{"extensionId":"app.marquee.public-domain","enabled":true}}"#;
+        let (status, enabled) = invoke_json(&server, "bob", enable).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {enabled}");
+        assert_eq!(enabled["enabled"], serde_json::json!(true));
+        let (status, health) = invoke_json(
+            &server,
+            "bob",
+            r#"{"command":"extension_health","args":{"extensionId":"app.marquee.public-domain"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {health}");
+        let (status, logs) = invoke_json(
+            &server,
+            "bob",
+            r#"{"command":"extension_logs","args":{"extensionId":"app.marquee.public-domain"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {logs}");
+
+        // Remove is owner-only too.
+        let remove = r#"{"command":"extension_remove","args":{"extensionId":"test.owner.pack"}}"#;
+        let (status, value) = invoke_json(&server, "bob", remove).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+        let (status, value) = invoke_json(&server, "alice", remove).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
+        let (status, list) = invoke_json(&server, "alice", read).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!list
+            .as_array()
+            .expect("list")
+            .iter()
+            .any(|item| item["id"] == serde_json::json!("test.owner.pack")));
+    }
+
+    #[tokio::test]
+    async fn pending_token_from_one_subject_is_refused_for_another() {
+        let server = build_test_server("extension-pending-subject");
+        let _alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        let package = management_package(
+            "test.pending.pack",
+            "Pending Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let (status, inspection) =
+            invoke_json(&server, "bob", &extension_inspect_payload(&package)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        let token = inspection["token"].as_str().expect("token").to_string();
+
+        // Alice is the owner, so the owner gate passes; the token is still
+        // bound to bob and must answer as expired.
+        let (status, value) =
+            invoke_json(&server, "alice", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["code"], serde_json::json!("EXT_PENDING_EXPIRED"));
+
+        // The refused attempt did not consume bob's token, and bob is still a
+        // member who cannot install.
+        let (status, value) =
+            invoke_json(&server, "bob", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_extension_targets_answer_not_found() {
+        let server = build_test_server("extension-cross-tenant");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        seed_extension(&server, alice, "test.alice.only", "Alice Only");
+
+        for command in ["extension_toggle", "extension_health", "extension_logs"] {
+            let args = if command == "extension_toggle" {
+                r#""extensionId":"test.alice.only","enabled":false"#
+            } else {
+                r#""extensionId":"test.alice.only""#
+            };
+            let payload = format!(r#"{{"command":"{command}","args":{{{args}}}}}"#);
+            let (status, value) = invoke_json(&server, "bob", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{command} must not reach another tenant: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        }
+
+        // A member cannot remove at all.
+        let remove = r#"{"command":"extension_remove","args":{"extensionId":"test.alice.only"}}"#;
+        let (status, value) = invoke_json(&server, "bob", remove).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+
+        // Transfer the owner role so the remove gate passes, then prove the
+        // target is still resolved per tenant.
+        server
+            .app
+            .db
+            .with_conn(|conn| crate::db::scoped::console_set_role(conn, "bob", "owner"))
+            .expect("transfer owner");
+        let (status, value) = invoke_json(&server, "bob", remove).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // Alice is a member now but may still toggle her own row.
+        let toggle = r#"{"command":"extension_toggle","args":{"extensionId":"test.alice.only","enabled":false}}"#;
+        let (status, toggled) = invoke_json(&server, "alice", toggle).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {toggled}");
+        assert_eq!(toggled["enabled"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn extension_upload_over_each_cap_is_rejected() {
+        let server = build_test_server("extension-upload-caps");
+        let _alice = claim_tenant(&server, "alice");
+
+        let over_mqx = vec![0u8; crate::ext::package::MAX_ARCHIVE_BYTES + 1];
+        let (status, value) = upload(&server, "alice", "mqx", over_mqx).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+
+        let over_aether = vec![0u8; crate::ext::aether::MAX_PACK_BYTES as usize + 1];
+        let (status, value) = upload(&server, "alice", "aether", over_aether).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+
+        // Under the Aether cap the bound passes and the import action stays 501.
+        let (status, value) =
+            upload(&server, "alice", "aether", br#"{"sources":[]}"#.to_vec()).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "unexpected body: {value}"
+        );
+        assert_eq!(value["code"], serde_json::json!("NOT_IMPLEMENTED"));
+
+        // A valid .mqx under the cap inspects through the raw route.
+        let package = management_package(
+            "test.upload.pack",
+            "Upload Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let (status, inspection) = upload(&server, "alice", "mqx", package).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        assert_eq!(inspection["id"], serde_json::json!("test.upload.pack"));
+        assert!(inspection["token"]
+            .as_str()
+            .is_some_and(|token| token.len() == 64));
+
+        // The invoke body has its own bound, separate from the package caps.
+        let huge = format!(
+            r#"{{"command":"extension_inspect","args":{{"data":"{}"}}}}"#,
+            "A".repeat(2 * 1024 * 1024)
+        );
+        let (status, value) = invoke_json(&server, "alice", &huge).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+    }
+
+    #[tokio::test]
+    async fn inspect_parses_uploaded_bytes_without_running_package_code() {
+        let server = build_test_server("extension-inspect-no-run");
+        let _alice = claim_tenant(&server, "alice");
+        // This code would throw if the host ever evaluated it.
+        let package = management_package(
+            "test.inspect.norun",
+            "No Run Pack",
+            "1.0.0",
+            "throw new Error('INSPECT_RAN_CODE');",
+        );
+        let (status, inspection) =
+            invoke_json(&server, "alice", &extension_inspect_payload(&package)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        assert_eq!(inspection["id"], serde_json::json!("test.inspect.norun"));
+
+        // Inspect stores nothing: no extension row and no log line exists.
+        let (status, list) = invoke_json(
+            &server,
+            "alice",
+            r#"{"command":"extension_list","args":{}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!list
+            .as_array()
+            .expect("list")
+            .iter()
+            .any(|item| item["id"] == serde_json::json!("test.inspect.norun")));
+        let logs: i64 = server
+            .app
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM extension_logs WHERE extension_id = ?1",
+                    ["test.inspect.norun"],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("log count");
+        assert_eq!(logs, 0);
+    }
+
+    #[tokio::test]
+    async fn extension_inspect_refuses_a_local_path_from_the_web() {
+        let server = build_test_server("extension-inspect-path");
+        let _alice = claim_tenant(&server, "alice");
+        let package = management_package(
+            "test.path.pack",
+            "Path Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let path_only = r#"{"command":"extension_inspect","args":{"path":"C:\\packs\\test.mqx"}}"#;
+        let (status, value) = invoke_json(&server, "alice", path_only).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(&package);
+        let path_and_data = format!(
+            r#"{{"command":"extension_inspect","args":{{"data":"{data}","path":"C:\\packs\\test.mqx"}}}}"#
+        );
+        let (status, value) = invoke_json(&server, "alice", &path_and_data).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+    }
+
+    #[tokio::test]
+    async fn install_without_consent_answers_ext_consent_required() {
+        let server = build_test_server("extension-consent");
+        let _alice = claim_tenant(&server, "alice");
+        let package = management_package(
+            "test.consent.pack",
+            "Consent Pack",
+            "1.0.0",
+            "globalThis.marquee = {};",
+        );
+        let (status, inspection) =
+            invoke_json(&server, "alice", &extension_inspect_payload(&package)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {inspection}");
+        let token = inspection["token"].as_str().expect("token").to_string();
+
+        let (status, value) =
+            invoke_json(&server, "alice", &extension_install_payload(&token, false)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["code"], serde_json::json!("EXT_CONSENT_REQUIRED"));
+
+        // The failed consent click did not consume the token.
+        let (status, installed) =
+            invoke_json(&server, "alice", &extension_install_payload(&token, true)).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {installed}");
+        assert_eq!(installed["id"], serde_json::json!("test.consent.pack"));
+    }
+
+    #[tokio::test]
+    async fn extension_logs_never_leak_another_tenant_or_a_secret() {
+        let server = build_test_server("extension-logs-safe");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        seed_extension(&server, alice, "test.alice.logs", "Alice Logs");
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                crate::db::extensions::insert_log(
+                    conn,
+                    alice,
+                    "test.alice.logs",
+                    "info",
+                    "source answered token=LOG_SECRET_VALUE",
+                )
+            })
+            .expect("seed log");
+
+        let payload = r#"{"command":"extension_logs","args":{"extensionId":"test.alice.logs"}}"#;
+        let (status, value) = invoke_json(&server, "bob", payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        let (status, logs) = invoke_json(&server, "alice", payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {logs}");
+        let text = serde_json::to_string(&logs).expect("logs json");
+        assert!(
+            text.contains("[redacted]"),
+            "the secret marker was not redacted: {text}"
+        );
+        for sentinel in [
+            "LOG_SECRET_VALUE",
+            EXTENSION_CODE_SENTINEL,
+            EXTENSION_MANIFEST_SENTINEL,
+            EXTENSION_STORAGE_SENTINEL,
+        ] {
+            assert!(
+                !text.contains(sentinel),
+                "the logs leaked {sentinel}: {text}"
+            );
+        }
     }
 }

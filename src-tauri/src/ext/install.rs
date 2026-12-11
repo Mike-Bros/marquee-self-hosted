@@ -1,7 +1,4 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -10,11 +7,11 @@ use serde::Serialize;
 use crate::db::extensions::ExtensionRow;
 use crate::error::{AppError, AppResult};
 use crate::ext::manifest::Manifest;
-use crate::ext::package::{parse_package, ExtPackage, MAX_ARCHIVE_BYTES};
+use crate::ext::package::{parse_package, ExtPackage};
 
 pub const PENDING_TTL_SECS: u64 = 300;
-const MAX_PENDING: usize = 8;
-const MAX_PATH_BYTES: usize = 4096;
+const MAX_PENDING_PER_SUBJECT: usize = 8;
+const MAX_SUBJECT_BYTES: usize = 256;
 const MAX_TOKEN_BYTES: usize = 128;
 
 /// What the permission sheet shows. The token is one-time and lives only in
@@ -77,11 +74,13 @@ pub struct PendingPackage {
     expires_at: Instant,
 }
 
-/// Inspected packages wait here for a consent click. The entry expires after
-/// five minutes and install re-parses the stored bytes, so a swapped file on
-/// disk cannot change what the user reviewed.
+/// Inspected packages wait here for a consent click. Each entry is keyed by
+/// the verified subject that uploaded it and by its one-time token, so a token
+/// issued to one subject cannot be consumed by another. The entry expires
+/// after five minutes and install re-parses the stored bytes, so nothing on a
+/// disk can change what the user reviewed. Bytes and manifest stay in memory.
 pub struct PendingStore {
-    entries: Mutex<HashMap<String, PendingPackage>>,
+    entries: Mutex<HashMap<(String, String), PendingPackage>>,
     ttl: Duration,
 }
 
@@ -105,10 +104,17 @@ impl PendingStore {
 
     pub fn insert(
         &self,
+        subject: &str,
         bytes: Vec<u8>,
         manifest: Manifest,
         code_sha256: String,
     ) -> AppResult<String> {
+        if subject.trim().is_empty()
+            || subject.len() > MAX_SUBJECT_BYTES
+            || subject.chars().any(char::is_control)
+        {
+            return Err(AppError::unauthorized());
+        }
         let now = Instant::now();
         let token = random_token()?;
         let mut entries = self
@@ -116,20 +122,18 @@ impl PendingStore {
             .lock()
             .map_err(|_| AppError::internal("The package inspection store is unavailable."))?;
         entries.retain(|_, pending| pending.expires_at > now);
-        while entries.len() >= MAX_PENDING {
-            let oldest = entries
-                .iter()
-                .min_by_key(|(_, pending)| pending.expires_at)
-                .map(|(token, _)| token.clone());
-            match oldest {
-                Some(token) => {
-                    entries.remove(&token);
-                }
-                None => break,
-            }
+        let mut owned: Vec<((String, String), Instant)> = entries
+            .iter()
+            .filter(|((owner, _), _)| owner == subject)
+            .map(|(key, pending)| (key.clone(), pending.expires_at))
+            .collect();
+        while owned.len() >= MAX_PENDING_PER_SUBJECT {
+            owned.sort_by_key(|(_, expires_at)| *expires_at);
+            let (oldest, _) = owned.remove(0);
+            entries.remove(&oldest);
         }
         entries.insert(
-            token.clone(),
+            (subject.to_string(), token.clone()),
             PendingPackage {
                 bytes,
                 manifest,
@@ -140,7 +144,9 @@ impl PendingStore {
         Ok(token)
     }
 
-    pub fn take(&self, token: &str) -> AppResult<PendingPackage> {
+    /// Consume one token for the subject it was issued to. A token presented
+    /// by another subject answers as expired and stays usable by its owner.
+    pub fn take(&self, subject: &str, token: &str) -> AppResult<PendingPackage> {
         if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
             return Err(AppError::extension_pending_expired());
         }
@@ -148,7 +154,8 @@ impl PendingStore {
             .entries
             .lock()
             .map_err(|_| AppError::internal("The package inspection store is unavailable."))?;
-        let Some(pending) = entries.remove(token) else {
+        let key = (subject.to_string(), token.to_string());
+        let Some(pending) = entries.remove(&key) else {
             return Err(AppError::extension_pending_expired());
         };
         if Instant::now() >= pending.expires_at {
@@ -171,31 +178,11 @@ impl PendingStore {
     }
 }
 
-/// Read one `.mqx` file with the archive cap applied while reading. No path is
-/// returned in an error and nothing is written to disk.
-pub fn read_and_parse(path: &str) -> AppResult<(Vec<u8>, ExtPackage)> {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES {
-        return Err(AppError::validation("Choose a .mqx package file."));
-    }
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    if !extension.eq_ignore_ascii_case("mqx") {
-        return Err(AppError::extension_package_invalid(
-            "The package must be a .mqx file.",
-        ));
-    }
-    let file = File::open(path).map_err(|_| {
-        AppError::extension_package_invalid("The package file could not be opened.")
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| AppError::extension_package_invalid("The package file could not be read."))?;
-    let package = parse_package(&bytes)
-        .map_err(|error| AppError::extension_package_invalid(error.message))?;
-    Ok((bytes, package))
+/// Parse uploaded package bytes with the same in-memory reader the desktop
+/// core uses. No file is opened, no path is accepted and nothing is extracted
+/// to disk.
+pub fn parse_upload(bytes: &[u8]) -> AppResult<ExtPackage> {
+    parse_package(bytes).map_err(|error| AppError::extension_package_invalid(error.message))
 }
 
 pub fn build_inspect(
@@ -350,26 +337,52 @@ mod tests {
     }
 
     #[test]
-    fn pending_tokens_are_one_time_and_expire() {
+    fn pending_tokens_are_subject_bound_one_time_and_expire() {
         let store = PendingStore::with_ttl(Duration::from_secs(60));
         let manifest = valid_manifest();
         let token = store
-            .insert(b"bytes".to_vec(), manifest, "hash".to_string())
+            .insert("alice", b"bytes".to_vec(), manifest, "hash".to_string())
             .expect("insert");
         assert_eq!(store.len(), 1);
-        let pending = store.take(&token).expect("take");
+        assert_eq!(
+            store
+                .take("bob", &token)
+                .expect_err("cross subject")
+                .code
+                .as_str(),
+            "EXT_PENDING_EXPIRED"
+        );
+        assert_eq!(
+            store.len(),
+            1,
+            "a refused subject must not consume the token"
+        );
+        let pending = store.take("alice", &token).expect("take");
         assert_eq!(pending.code_sha256, "hash");
         assert_eq!(
-            store.take(&token).expect_err("reuse").code.as_str(),
+            store
+                .take("alice", &token)
+                .expect_err("reuse")
+                .code
+                .as_str(),
             "EXT_PENDING_EXPIRED"
         );
 
         let expired = PendingStore::with_ttl(Duration::ZERO);
         let token = expired
-            .insert(b"bytes".to_vec(), valid_manifest(), "hash".to_string())
+            .insert(
+                "alice",
+                b"bytes".to_vec(),
+                valid_manifest(),
+                "hash".to_string(),
+            )
             .expect("insert");
         assert_eq!(
-            expired.take(&token).expect_err("expired").code.as_str(),
+            expired
+                .take("alice", &token)
+                .expect_err("expired")
+                .code
+                .as_str(),
             "EXT_PENDING_EXPIRED"
         );
     }

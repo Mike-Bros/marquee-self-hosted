@@ -493,6 +493,30 @@ fn require_extension(
         .ok_or_else(|| AppError::not_found("That extension is not installed."))
 }
 
+/// Store a community package in the caller's tenant. Trust is assigned by the
+/// server and a built-in id already owned by this tenant is refused by the
+/// core installer. A same-id update keeps storage and the enabled flag.
+pub fn extension_install_community(
+    conn: &Connection,
+    scope: Scope,
+    manifest: &crate::ext::manifest::Manifest,
+    code: &str,
+    code_sha256: &str,
+) -> AppResult<ExtensionRow> {
+    crate::db::extensions::install_community(conn, scope.tenant_id, manifest, code, code_sha256)
+}
+
+/// Whether the caller's user row holds the owner role. The answer comes from
+/// users.role for the resolved scope, never from a header or a request body.
+pub fn user_is_owner(conn: &Connection, scope: Scope) -> AppResult<bool> {
+    let owner: bool = conn.query_row(
+        "SELECT role = 'owner' FROM users WHERE id = ?1",
+        [scope.user_id],
+        |row| row.get(0),
+    )?;
+    Ok(owner)
+}
+
 /// Toggle one extension in the caller's tenant and return the updated row.
 pub fn extension_set_enabled(
     conn: &Connection,

@@ -88,6 +88,8 @@ Not verified in this session: a browser click-through against a running server b
 
 `extension_list` and `extension_plan` are now implemented (Phase 1a and Phase 2a, see `docs/EXTENSION-PACKS.md`); every other extension, verify, progress, import, fork and CloudStream command still answers 501.
 
+Phase 3a (see `docs/EXTENSION-PACKS.md`) implements the six extension management commands: `extension_inspect`, `extension_install`, `extension_remove`, `extension_toggle`, `extension_health` and `extension_logs`. `extension_verify`, `extension_progress_set`, `aether_pack_import`, the fork commands and the CloudStream commands stay 501.
+
 ## Boundaries kept
 
 - No frontend source change, no media proxy route change, no container change, no mTLS, no OIDC, no release, no tag and no `marquee-releases` change.
