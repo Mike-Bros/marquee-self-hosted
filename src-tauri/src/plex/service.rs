@@ -559,7 +559,7 @@ impl PlexService {
         let duration_sec = transcode_duration_sec(item);
         let resume_position_sec =
             start_position_sec.or_else(|| choose_resume(local_playback, item, duration_sec));
-        let session_id = crate::proxy::random_hex(16);
+        let session_id = crate::proxy::random_hex(16)?;
         let query = crate::plex::client::transcode_query(
             &item.rating_key,
             &session_id,

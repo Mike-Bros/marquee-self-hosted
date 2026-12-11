@@ -2,6 +2,8 @@
 
 Marquee Self-Hosted is a separate self-hosted multi-user product. This document records the native playback swap: what was wired, which formats now play, how the recorded security shape is kept, what was verified in this session and what remains open. It is not an options study and it changes nothing in the desktop repository.
 
+The parked issues from the review of the first native playback commit were fixed in a later hardening slice, recorded in `docs/NATIVE-PLAYBACK-HARDENING.md`.
+
 ## Why a server process is needed
 
 The browser has no mpv video surface. The copied desktop native player draws into a Tauri window, which the self-hosted web client does not have. So the smallest bridge is: the server runs the mpv player for one native stream, mpv decodes the source and encodes HLS with H.264 and AAC, and the existing hls.js path in `src/lib/components/Player.svelte` plays that stream. Server transcode stays available as the fallback. Browser playback is unchanged.

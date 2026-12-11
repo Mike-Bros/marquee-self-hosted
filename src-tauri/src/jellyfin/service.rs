@@ -233,7 +233,7 @@ impl JellyfinService {
         let now = Instant::now();
         pending.retain(|_, entry| now < entry.expires_at && entry.base_url != normalized.display);
         let handle = loop {
-            let candidate = random_hex(16);
+            let candidate = random_hex(16)?;
             if !pending.contains_key(&candidate) {
                 break candidate;
             }
@@ -606,10 +606,13 @@ impl JellyfinService {
                 subtitle_tracks(proxy_base, &item.item_id, source_id, &source.media_streams)
             })
             .unwrap_or_default();
-        let play_session_id = info
+        let play_session_id = match info
             .play_session_id
             .filter(|value| value.len() <= 128 && safe_session_id(value))
-            .unwrap_or_else(|| random_hex(16));
+        {
+            Some(value) => value,
+            None => random_hex(16)?,
+        };
         let local_completed = local_playback.is_some_and(|record| record.played);
         let local_resume = local_playback
             .filter(|record| !record.played && record.position_sec > 0)
@@ -734,10 +737,13 @@ impl JellyfinService {
         let Some(returned_url) = returned_url else {
             return Err(fallback());
         };
-        let base_session_id = reply
+        let base_session_id = match reply
             .play_session_id
             .filter(|value| value.len() <= 128 && safe_session_id(value))
-            .unwrap_or_else(|| random_hex(16));
+        {
+            Some(value) => value,
+            None => random_hex(16)?,
+        };
         let variant_base = if source_id.is_empty() {
             "transcode".to_string()
         } else {

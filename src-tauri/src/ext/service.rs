@@ -1239,7 +1239,7 @@ impl ExtensionService {
                 parsed.clone(),
                 headers.clone(),
                 media_origins.clone(),
-            ))
+            )?)
         } else {
             None
         };
@@ -1271,7 +1271,7 @@ impl ExtensionService {
                 parsed.clone(),
                 native_headers,
                 media_origins.clone(),
-            ));
+            )?);
         }
         let stream_url = match &entry_id {
             Some(id) => proxy.proxy_url_for(id).await?,
@@ -1286,8 +1286,11 @@ impl ExtensionService {
             let Ok(caption_url) = reqwest::Url::parse(&caption.url) else {
                 continue;
             };
-            let caption_id =
-                proxy.register_with_origins(caption_url, headers.clone(), media_origins.clone());
+            let Ok(caption_id) =
+                proxy.register_with_origins(caption_url, headers.clone(), media_origins.clone())
+            else {
+                continue;
+            };
             let Ok(caption_proxy) = proxy.proxy_url_for(&caption_id).await else {
                 continue;
             };

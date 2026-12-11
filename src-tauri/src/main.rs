@@ -68,9 +68,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    state
+    if let Err(error) = state
         .native
-        .configure(config.bind_addr, config.data_dir.join("native"));
+        .configure(config.bind_addr, config.data_dir.join("native"))
+    {
+        eprintln!(
+            "native playback could not be configured: {}",
+            error.code.as_str()
+        );
+        return ExitCode::FAILURE;
+    }
     state.native.spawn_reaper();
 
     if !config.app_secret_key_present {

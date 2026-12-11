@@ -257,7 +257,7 @@ impl ProxySession {
         let address: SocketAddr = listener.local_addr().map_err(|_| {
             AppError::media_playback_proxy("The local stream proxy has no address.")
         })?;
-        let path_token = random_hex(TOKEN_BYTES);
+        let path_token = random_hex(TOKEN_BYTES)?;
         let state = Arc::new(ProxyState {
             token,
             path_token: path_token.clone(),
@@ -304,10 +304,10 @@ impl ProxySession {
         auth: ProxyAuth,
         client: reqwest::Client,
         server_id: &str,
-    ) -> Self {
+    ) -> AppResult<Self> {
         let state = Arc::new(ProxyState {
             token,
-            path_token: random_hex(TOKEN_BYTES),
+            path_token: random_hex(TOKEN_BYTES)?,
             auth,
             base: base_url.clone(),
             port: 0,
@@ -316,7 +316,7 @@ impl ProxySession {
             transcode: Mutex::new(None),
             jellyfin_transcode: Mutex::new(None),
         });
-        Self {
+        Ok(Self {
             server_id: server_id.to_string(),
             token: String::new(),
             auth,
@@ -325,7 +325,7 @@ impl ProxySession {
             state,
             shutdown: None,
             task: None,
-        }
+        })
     }
 
     fn public_base(&self) -> &str {
@@ -448,7 +448,7 @@ impl ProxyManager {
                 auth,
                 self.client.clone(),
                 server_id,
-            )
+            )?
         };
         session.token = token.to_string();
         let public_base = session.public_base().to_string();
@@ -738,6 +738,12 @@ pub(crate) async fn forward_media_request(
             };
 
         if response.status().is_redirection() {
+            // Redirects are followed by hand, one hop at a time, and only to
+            // the exact origin of the registered media server. The credential
+            // header is re-attached by send_upstream for that same origin, so
+            // no stored header can ever cross to another host: the only
+            // headers forwarded from the browser request are Range and
+            // If-Range, and they stay on this origin too.
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
                 return plain(
                     StatusCode::BAD_GATEWAY,
@@ -1589,18 +1595,27 @@ fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Respons
     response
 }
 
-pub fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> AppResult<String> {
+    random_hex_with(bytes, getrandom::getrandom)
+}
+
+/// Shared random token path. The fill seam exists so a test can prove that a
+/// failed random source never yields a token, even when the buffer was partly
+/// written. A failed OS random source must not fall back to a predictable
+/// token.
+fn random_hex_with<S>(
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), S>,
+) -> AppResult<String> {
     let mut value = vec![0u8; bytes];
-    if getrandom::getrandom(&mut value).is_err() {
-        // A failed OS random source must not fall back to a predictable token.
-        value.fill(0x5a);
-    }
+    fill(&mut value)
+        .map_err(|_| AppError::internal("The operating system random source is unavailable."))?;
     let mut output = String::with_capacity(bytes * 2);
     for byte in value {
         use std::fmt::Write;
         let _ = write!(output, "{byte:02x}");
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -2932,11 +2947,21 @@ mod tests {
 
     #[test]
     fn tokens_are_random_hex_and_constant_time_compared() {
-        let first = random_hex(32);
-        let second = random_hex(32);
+        let first = random_hex(32).expect("first token");
+        let second = random_hex(32).expect("second token");
         assert_eq!(first.len(), 64);
         assert_ne!(first, second);
         assert!(constant_time_eq(first.as_bytes(), first.as_bytes()));
         assert!(!constant_time_eq(first.as_bytes(), second.as_bytes()));
+    }
+
+    #[test]
+    fn a_failed_random_source_never_yields_a_token() {
+        let failed = random_hex_with(32, |value| {
+            // Even a partly written buffer must not become a token.
+            value.fill(0x5a);
+            Err(())
+        });
+        assert!(failed.is_err());
     }
 }

@@ -82,6 +82,10 @@
   import { parseJellyfinItemId } from "../jellyfin";
   import { parsePlexItemId } from "../plex";
   import { NativeSession, type NativeErrorEvent } from "../player/native.svelte";
+  import {
+    NativeSessionTracker,
+    nativePlaylistSessionId,
+  } from "../player/native-sessions";
   import { isBuiltinPlayableTitle } from "../player/sources";
   import { preferredAudioIndex } from "../player/language";
   import {
@@ -239,6 +243,14 @@
   let resumeTimer: number | null = null;
   let qualityTimer: number | null = null;
   let pendingResumeSec: number | null = null;
+  // A hidden page gives its native encoder back. This remembers where
+  // playback was so returning to the page can reopen it at the same spot.
+  let hiddenResume: {
+    position: number;
+    wasPlaying: boolean;
+    burnInStreamId: string | null;
+    subtitleId: string | null;
+  } | null = null;
   let lastSaved = 0;
   let hasStarted = false;
   let autoPlayPending = true;
@@ -262,6 +274,9 @@
   // Native surface. Rust owns mpv; this component owns the overlay, the
   // sanitized clock and the typed intents.
   const native = new NativeSession();
+  // The server native HLS sessions this page opened, closed through
+  // player_native_close as soon as the page stops using them.
+  const nativeSessions = new NativeSessionTracker();
   let engine = $state<Engine>("web");
   let nativeError = $state<NativeErrorView | null>(null);
   let nativeErrorEl = $state<HTMLDivElement>();
@@ -1122,6 +1137,8 @@
     subtitleId?: string;
     /** One-time server fallback after the native surface fails. */
     forceTranscode?: boolean;
+    /** Position to seek to once a reloaded stream is ready. */
+    resumeAtSec?: number | null;
     /**
      * A fallback already chose this exact row. It wins over the plan index of
      * the failed plan, which still points at the variant that just died.
@@ -1296,7 +1313,13 @@
         return;
       }
       await loadSubtitleTracks(fetched.subtitles);
-      await applyResume(fetched);
+      if (options.resumeAtSec != null) {
+        // A reload at a known position does not need the resume lookup.
+        pendingResumeSec =
+          options.resumeAtSec > 0.5 ? options.resumeAtSec : null;
+      } else {
+        await applyResume(fetched);
+      }
       status = "ready";
       pstreamFallbackTried.clear();
       await tick();
@@ -2859,6 +2882,12 @@
     }
     if (!videoEl) return;
     if (ended) {
+      // The native session closed when the stream ended, so an HLS replay
+      // goes through the plan again instead of the dead playlist.
+      if (plan?.kind === "hls") {
+        replay();
+        return;
+      }
       ended = false;
       videoEl.currentTime = 0;
       current = 0;
@@ -3458,6 +3487,9 @@
     ended = true;
     buffering = false;
     showControls();
+    // The encoder finished with the stream. A replay plans a new session,
+    // so this one can go now.
+    nativeSessions.close(nativePlaylistSessionId(activeVariantUrl));
     void persist(true, "stopped");
     void stopTranscode();
   }
@@ -3473,6 +3505,9 @@
     }
     buffering = false;
     playing = true;
+    // This stream is the one in use, so native sessions a replaced plan left
+    // open can go now.
+    nativeSessions.keepCurrentPlan();
     variantSwitchPending = false;
     if (switchChain) {
       switchFrameSeen = true;
@@ -3558,6 +3593,7 @@
       void persist(false, "stopped");
     }
     if (engine === "native") void native.close();
+    nativeSessions.closeAll();
     document.documentElement.classList.remove("native-mpv");
     destroyHls();
     void stopTranscode();
@@ -3673,8 +3709,62 @@
     wake();
   }
 
+  /**
+   * Hiding the page gives the native encoder back, but only when the stream
+   * is not still in use and the plan can be opened again on return. Picture
+   * in picture keeps playing, an open browser challenge owns its own flow,
+   * and an error panel has nothing to resume. A Stremio or anonymous
+   * extension plan carries a selection that loadPlan cannot rebuild, so its
+   * session stays with the idle reaper.
+   */
+  function hiddenReleaseAllowed(): boolean {
+    return Boolean(
+      plan &&
+        status === "ready" &&
+        !ended &&
+        !switchChain &&
+        challenge === null &&
+        nativeError === null &&
+        mediaError === "" &&
+        !inPip &&
+        !document.pictureInPictureElement &&
+        !isStremioPlan &&
+        (!isPstreamPlan || pstreamSelection !== null) &&
+        nativeSessions.hasOpen() &&
+        nativePlaylistSessionId(activeVariantUrl),
+    );
+  }
+
   function onVisibilityChange(): void {
-    if (document.hidden && plan) void persist(false, "progress");
+    if (document.hidden) {
+      if (plan) void persist(false, "progress");
+      // The position is kept so the player can reopen where it was when the
+      // page returns.
+      if (hiddenReleaseAllowed()) {
+        const selected = subtitleTracks.find((track) => track.id === subtitleId);
+        hiddenResume = {
+          position: current,
+          wasPlaying: playing,
+          burnInStreamId: selected?.burnIn ? burnInStreamId(selected) : null,
+          // Only a burn-in id is stable across a new plan. A text choice is
+          // kept by subtitleChoice and applied by the preference.
+          subtitleId: selected?.burnIn ? selected.id : null,
+        };
+        videoEl?.pause();
+        nativeSessions.closeAll();
+      }
+      return;
+    }
+    if (!hiddenResume) return;
+    const resume = hiddenResume;
+    hiddenResume = null;
+    void loadPlan({
+      burnInStreamId: resume.burnInStreamId,
+      subtitleId: resume.subtitleId ?? undefined,
+      resumeAtSec: resume.position,
+    }).then(() => {
+      if (resume.wasPlaying && engine !== "native") resumePlayPending = true;
+    });
   }
 
   $effect(() => {
@@ -3713,6 +3803,13 @@
     }
     void attachHls(video, url, activePlan);
     return () => destroyHls();
+  });
+
+  // Every plan can point at server native HLS sessions. Remember them when a
+  // plan opens; the ones a replaced plan owned are closed once the new
+  // stream really plays, so a failed switch can still restore the old plan.
+  $effect(() => {
+    nativeSessions.setPlan(plan);
   });
 
   // The native surface reports at 4 Hz. Mirror it into the existing UI state
@@ -3770,6 +3867,7 @@
         void persist(false, "stopped");
       }
       void native.close();
+      nativeSessions.closeAll();
       document.documentElement.classList.remove("native-mpv");
       void stopTranscode();
       if (idleTimer !== null) window.clearTimeout(idleTimer);

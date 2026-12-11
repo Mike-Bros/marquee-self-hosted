@@ -2001,6 +2001,11 @@ export async function playerNativeCommand(
   await call<void>("player_native_command", { sessionId, command });
 }
 
+/** Stop one native stream owned by the caller and free its encoder slot. */
+export async function playerNativeClose(sessionId: string): Promise<void> {
+  await call<void>("player_native_close", { sessionId });
+}
+
 export async function mediaPlaybackOpen(
   serverId: string,
   itemId: string,

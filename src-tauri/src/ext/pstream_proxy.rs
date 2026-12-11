@@ -497,7 +497,7 @@ impl PstreamProxy {
         }
     }
 
-    pub fn register(&self, url: Url, headers: Vec<(String, String)>) -> String {
+    pub fn register(&self, url: Url, headers: Vec<(String, String)>) -> AppResult<String> {
         self.register_with_origins(url, headers, Vec::new())
     }
 
@@ -509,8 +509,8 @@ impl PstreamProxy {
         url: Url,
         headers: Vec<(String, String)>,
         media_origins: Vec<HostRule>,
-    ) -> String {
-        let id = crate::proxy::random_hex(8);
+    ) -> AppResult<String> {
+        let id = crate::proxy::random_hex(8)?;
         if let Ok(mut entries) = self.entries.try_lock() {
             entries.insert(
                 id.clone(),
@@ -521,7 +521,7 @@ impl PstreamProxy {
                 },
             );
         }
-        id
+        Ok(id)
     }
 
     pub async fn proxy_url_for(&self, id: &str) -> AppResult<String> {
@@ -545,7 +545,7 @@ impl PstreamProxy {
                 "The extension stream proxy is unavailable.",
             ));
         }
-        let token = crate::proxy::random_hex(32);
+        let token = crate::proxy::random_hex(32)?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| {
@@ -683,7 +683,9 @@ impl PstreamProxy {
         kind: ProbeKind,
     ) -> ProbeOutcome {
         let (fetch_url, direct) = if needs_proxy || !headers.is_empty() {
-            let id = self.register(url.clone(), headers.to_vec());
+            let Ok(id) = self.register(url.clone(), headers.to_vec()) else {
+                return ProbeOutcome::unknown("unprobed");
+            };
             match self.proxy_url_for(&id).await {
                 Ok(fetch_url) => (fetch_url, false),
                 Err(_) => return ProbeOutcome::unknown("unprobed"),
@@ -835,11 +837,14 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
         let mut response = match send_upstream(
             &state.client,
             &upstream,
-            &entry.headers,
-            request.headers(),
-            head,
-            is_playlist_hint,
-            &state.cookies,
+            UpstreamRequest {
+                origin: &entry.url,
+                headers: &entry.headers,
+                incoming: request.headers(),
+                head,
+                is_playlist: is_playlist_hint,
+                cookies: &state.cookies,
+            },
         )
         .await
         {
@@ -1018,6 +1023,17 @@ fn same_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
+/// The only stored headers that may follow a redirect hop to another origin.
+/// They identify the request to a CDN without proving who the user is; any
+/// credential header (authorization, cookie, api key, token) stays on the
+/// origin the entry named.
+fn header_may_cross_origin(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept" | "accept-language" | "origin" | "referer" | "user-agent"
+    )
+}
+
 /// A redirect hop may leave the entry origin only for a host the pack
 /// declared. The declared rule is the same one net.fetch and row validation
 /// use, and the target must still be public https with no credentials, no
@@ -1033,15 +1049,32 @@ fn redirect_allowed(from: &Url, to: &Url, media_origins: &[HostRule]) -> bool {
     same_origin(from, to) || declared_origin_allowed(to, media_origins)
 }
 
+/// The per-request pieces `send_upstream` needs beyond the client and URL.
+struct UpstreamRequest<'a> {
+    /// The origin the proxy entry was registered for.
+    origin: &'a Url,
+    /// Stored headers from the entry.
+    headers: &'a [(String, String)],
+    /// Headers of the browser request.
+    incoming: &'a HeaderMap,
+    head: bool,
+    is_playlist: bool,
+    cookies: &'a ChallengeCookieStore,
+}
+
 async fn send_upstream(
     client: &reqwest::Client,
     url: &Url,
-    headers: &[(String, String)],
-    incoming: &HeaderMap,
-    head: bool,
-    is_playlist: bool,
-    cookies: &ChallengeCookieStore,
+    parts: UpstreamRequest<'_>,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    let UpstreamRequest {
+        origin,
+        headers,
+        incoming,
+        head,
+        is_playlist,
+        cookies,
+    } = parts;
     let method = if head {
         reqwest::Method::HEAD
     } else {
@@ -1056,7 +1089,12 @@ async fn send_upstream(
         request = request.header(reqwest::header::COOKIE, cookie);
     }
     for (name, value) in headers {
-        request = request.header(name.as_str(), value.as_str());
+        // Stored headers can carry credentials. On a redirect hop to another
+        // origin only presentation headers cross; an auth header stays on the
+        // origin the entry named.
+        if same_origin(origin, url) || header_may_cross_origin(name) {
+            request = request.header(name.as_str(), value.as_str());
+        }
     }
     if !is_playlist {
         if let Some(value) = incoming.get(RANGE) {
@@ -1421,7 +1459,7 @@ async fn register_rewritten_url(
             {
                 return Err(());
             }
-            let id = crate::proxy::random_hex(8);
+            let id = crate::proxy::random_hex(8).map_err(|_| ())?;
             {
                 let mut guard = entries.lock().await;
                 guard.insert(
@@ -1478,7 +1516,7 @@ async fn register_rewritten_url(
     if query_has_token(resolved.query()) {
         return Err(());
     }
-    let id = crate::proxy::random_hex(8);
+    let id = crate::proxy::random_hex(8).map_err(|_| ())?;
     {
         let mut guard = entries.lock().await;
         guard.insert(
@@ -1642,10 +1680,12 @@ mod tests {
             }
         });
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            Url::parse(&format!("http://{address}/film.mp4")).expect("upstream url"),
-            Vec::new(),
-        );
+        let id = proxy
+            .register(
+                Url::parse(&format!("http://{address}/film.mp4")).expect("upstream url"),
+                Vec::new(),
+            )
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -1745,10 +1785,12 @@ mod tests {
         ))
         .expect("playlist url");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            playlist_url,
-            vec![("referer".to_string(), REFERER.to_string())],
-        );
+        let id = proxy
+            .register(
+                playlist_url,
+                vec![("referer".to_string(), REFERER.to_string())],
+            )
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
 
         let client = reqwest::Client::new();
@@ -1853,10 +1895,12 @@ mod tests {
         ))
         .expect("caption url");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            caption_url,
-            vec![("referer".to_string(), REFERER.to_string())],
-        );
+        let id = proxy
+            .register(
+                caption_url,
+                vec![("referer".to_string(), REFERER.to_string())],
+            )
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
 
         let response = reqwest::Client::new()
@@ -1932,10 +1976,12 @@ mod tests {
         ))
         .expect("playlist url");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            playlist_url,
-            vec![("referer".to_string(), REFERER.to_string())],
-        );
+        let id = proxy
+            .register(
+                playlist_url,
+                vec![("referer".to_string(), REFERER.to_string())],
+            )
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
 
         let client = reqwest::Client::new();
@@ -2023,10 +2069,12 @@ mod tests {
         ))
         .expect("playlist url");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            playlist_url,
-            vec![("referer".to_string(), REFERER.to_string())],
-        );
+        let id = proxy
+            .register(
+                playlist_url,
+                vec![("referer".to_string(), REFERER.to_string())],
+            )
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
         let client = reqwest::Client::new();
         let body = client
@@ -2300,9 +2348,20 @@ mod tests {
         let second = Url::parse(&format!("http://localhost:{port}/film.mp4")).expect("second");
         let headers = HeaderMap::new();
         for url in [&first, &second] {
-            let response = send_upstream(&client, url, &[], &headers, true, false, &store)
-                .await
-                .expect("send");
+            let response = send_upstream(
+                &client,
+                url,
+                UpstreamRequest {
+                    origin: url,
+                    headers: &[],
+                    incoming: &headers,
+                    head: true,
+                    is_playlist: false,
+                    cookies: &store,
+                },
+            )
+            .await
+            .expect("send");
             drop(response);
         }
         let requests = mock.requests();
@@ -2314,6 +2373,83 @@ mod tests {
         assert_eq!(
             requests[1].headers.get("cookie").map(String::as_str),
             Some(secret)
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_credentials_do_not_follow_a_redirect_to_another_origin() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+
+        let mock = MockJellyfin::start(|_| Reply::bytes(200, "video/mp4", vec![1, 2, 3, 4]));
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let origin = Url::parse("http://127.0.0.1:1/entry").expect("origin");
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer stored".to_string()),
+            ("X-Api-Key".to_string(), "stored-key".to_string()),
+            ("Referer".to_string(), "https://pack.example/".to_string()),
+            ("User-Agent".to_string(), "marquee-test".to_string()),
+        ];
+        let incoming = HeaderMap::new();
+        let store = ChallengeCookieStore::new();
+        let response = send_upstream(
+            &client,
+            mock.base_url(),
+            UpstreamRequest {
+                origin: &origin,
+                headers: &headers,
+                incoming: &incoming,
+                head: true,
+                is_playlist: false,
+                cookies: &store,
+            },
+        )
+        .await
+        .expect("send");
+        drop(response);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            !request.headers.contains_key("authorization"),
+            "an auth header crossed to another origin"
+        );
+        assert!(
+            !request.headers.contains_key("x-api-key"),
+            "an api key crossed to another origin"
+        );
+        assert_eq!(
+            request.headers.get("referer").map(String::as_str),
+            Some("https://pack.example/")
+        );
+        assert_eq!(
+            request.headers.get("user-agent").map(String::as_str),
+            Some("marquee-test")
+        );
+
+        // The entry origin keeps every stored header.
+        let same = MockJellyfin::start(|_| Reply::bytes(200, "video/mp4", vec![1]));
+        let response = send_upstream(
+            &client,
+            same.base_url(),
+            UpstreamRequest {
+                origin: same.base_url(),
+                headers: &headers,
+                incoming: &incoming,
+                head: true,
+                is_playlist: false,
+                cookies: &store,
+            },
+        )
+        .await
+        .expect("send");
+        drop(response);
+        let requests = same.requests();
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer stored")
         );
     }
 
@@ -2330,7 +2466,9 @@ mod tests {
             )
         });
         let proxy = PstreamProxy::new();
-        let id = proxy.register(mock.base_url().clone(), Vec::new());
+        let id = proxy
+            .register(mock.base_url().clone(), Vec::new())
+            .expect("entry");
         let loopback = proxy.proxy_url_for(&id).await.expect("loopback");
         let response = reqwest::Client::new()
             .get(&loopback)
@@ -2357,12 +2495,14 @@ mod tests {
             )
         });
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            mock.base_url()
-                .join("bulk/challenge")
-                .expect("challenged url"),
-            Vec::new(),
-        );
+        let id = proxy
+            .register(
+                mock.base_url()
+                    .join("bulk/challenge")
+                    .expect("challenged url"),
+                Vec::new(),
+            )
+            .expect("entry");
         let record = proxy
             .probe_challenge(&id, Duration::from_secs(5))
             .await
@@ -2440,7 +2580,9 @@ mod tests {
 
         let mock = MockJellyfin::start(|_| Reply::bytes(403, "text/plain", b"no".to_vec()));
         let proxy = PstreamProxy::new();
-        let id = proxy.register(mock.base_url().clone(), Vec::new());
+        let id = proxy
+            .register(mock.base_url().clone(), Vec::new())
+            .expect("entry");
         assert!(proxy
             .probe_challenge(&id, Duration::from_secs(5))
             .await
@@ -2532,10 +2674,12 @@ mod tests {
         });
         let url = mock_url(&mock, "master.m3u8");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(
-            url,
-            vec![("referer".to_string(), "https://example.com/".to_string())],
-        );
+        let id = proxy
+            .register(
+                url,
+                vec![("referer".to_string(), "https://example.com/".to_string())],
+            )
+            .expect("entry");
         let hint = proxy
             .peek_format(
                 PeekTarget::Proxy(&id),
@@ -2565,7 +2709,7 @@ mod tests {
         });
         let url = mock_url(&mock, "master.m3u8");
         let proxy = PstreamProxy::new();
-        let id = proxy.register(url, Vec::new());
+        let id = proxy.register(url, Vec::new()).expect("entry");
         let hint = proxy
             .peek_format(
                 PeekTarget::Proxy(&id),
