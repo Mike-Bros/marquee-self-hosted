@@ -68,6 +68,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    state
+        .native
+        .configure(config.bind_addr, config.data_dir.join("native"));
+    state.native.spawn_reaper();
 
     if !config.app_secret_key_present {
         tracing::warn!("APP_SECRET_KEY is not set; encrypted secret writes will fail closed");
@@ -90,7 +94,12 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(bind = %config.bind_addr, "headless server listening");
-    if let Err(error) = axum::serve(listener, app).await {
+    if let Err(error) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("server stopped with an error: {error}");
         return ExitCode::FAILURE;
     }

@@ -3,6 +3,7 @@ pub mod console;
 pub mod dispatch;
 pub mod front_proxy;
 pub mod media_proxy;
+pub mod native_player;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ pub struct ServerState {
 }
 
 pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/api/invoke", post(invoke_handler))
         .route("/healthz", get(healthz))
         .route("/media", any(media_proxy::media_handler))
@@ -35,12 +36,27 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
             "/media/{server_id}/{*rest}",
             any(media_proxy::media_handler),
         )
+        .route(
+            "/native/{session_id}/master.m3u8",
+            get(native_player::playlist_handler),
+        )
+        .route(
+            "/native/{session_id}/{name}",
+            get(native_player::segment_handler),
+        )
         .fallback(any(static_handler))
         .layer(axum::middleware::from_fn_with_state(
             front_proxy,
             require_front_proxy,
-        ))
-        .with_state(Arc::new(state))
+        ));
+    // The loopback input route is intentionally outside the front proxy
+    // middleware: mpv cannot send Remote-User proof. It fails closed unless the
+    // peer is loopback and the per-session token matches.
+    let internal = Router::new().route(
+        "/native-input/{session_id}/{token}/media",
+        any(native_player::input_handler),
+    );
+    protected.merge(internal).with_state(Arc::new(state))
 }
 
 pub(super) fn status_for(code: ErrorCode) -> StatusCode {
@@ -1238,5 +1254,57 @@ mod tests {
         let (status, value) = invoke_json(&server, "alice", clear).await;
         assert_eq!(status, StatusCode::OK, "unexpected body: {value}");
         assert_eq!(value["cleared"], serde_json::json!(0));
+    }
+
+    #[tokio::test]
+    async fn native_stream_routes_require_the_owner_and_a_known_session() {
+        let server = build_test_server("native-stream-owner");
+        let request = authed(
+            HttpRequest::builder().uri("/native/0123456789abcdef0123456789abcdef/master.m3u8"),
+        );
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let request = HttpRequest::builder()
+            .uri("/native/0123456789abcdef0123456789abcdef/master.m3u8")
+            .body(TestBody::empty())
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn native_input_route_fails_closed_without_a_loopback_peer() {
+        let server = build_test_server("native-input-peer");
+        let request = HttpRequest::builder()
+            .uri("/native-input/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/media")
+            .body(TestBody::empty())
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn player_native_close_is_owner_only_and_never_unknown_ok() {
+        let server = build_test_server("native-close");
+        let payload = r#"{"command":"player_native_close","args":{"sessionId":"0123456789abcdef0123456789abcdef"}}"#;
+        let (status, value) = invoke_json(&server, "alice", payload).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["code"], serde_json::json!("NATIVE_SESSION_UNKNOWN"));
     }
 }

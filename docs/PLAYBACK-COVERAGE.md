@@ -2,14 +2,16 @@
 
 Marquee Self-Hosted is a separate self-hosted multi-user product for a homelab. It is not a refactor of the Marquee desktop app. This document records slice 20: a truth correction about playback in the web deployment. No playback command was implemented or changed by this slice. Every line reference below was read in this session.
 
+Update 2026-12-10: the server native path is now implemented. MKV and other native-routed formats are decoded by the server mpv player and delivered as HLS. The built-in `builtin:native-sample` MKV test pattern plays end to end in web mode. See `docs/LIBMPV-NATIVE-PLAYBACK.md` for what was wired, the security shape, the browser check and the remaining limits. The slice 20 line references below were read before that change and may have shifted.
+
 Code folder: `REPO_PLACEHOLDER`
 
 ## What plays today
 
-Only the built-in public-domain MP4 entries play end to end in web mode.
+Only the built-in public-domain MP4 entries play end to end in web mode, plus the built-in native test pattern through the server native path described below.
 
-- The web server implements one playback command, `player_source`: the route is at `src-tauri/src/server/dispatch.rs:75` and the handler at `src-tauri/src/server/dispatch.rs:883-890` resolves a title id through the copied core and the caller's own quality setting. The WebView never supplies a URL.
-- The built-in sources are three MP4 records, `src-tauri/src/player.rs:186-232`, each with kind MP4 at lines 192, 207 and 222. Each plan carries one variant with the web decoder at `src-tauri/src/player.rs:314-320`. An unknown title id is rejected at `src-tauri/src/player.rs:251-258`, so no other title gets a plan from this command.
+- The web server implements the playback plan command, `player_source`, and the owner-checked stop command `player_native_close`. `player_source` resolves a title id through the copied core and the caller's own quality setting. The WebView never supplies a URL.
+- The built-in sources are three MP4 records plus one native MKV test pattern. The three MP4 records each carry one variant with the web decoder. An unknown title id is rejected, so no other title gets a plan from this command.
 - The frontend mirrors the same three MP4 entries with the web decoder in `src/lib/player/sources.ts:12-88` (for example the first entry at lines 17-26).
 
 A current test proves the boundary from the other side: `player_source` is no longer the unimplemented example. The unimplemented-command test now uses `media_playback_plan` (`src-tauri/src/server/mod.rs:451-465`, the command at line 457), and `docs/COMMAND-COVERAGE-2.md` and `docs/COMMAND-COVERAGE-3.md` were corrected in this slice to stop listing `player_source` as unimplemented.
@@ -46,7 +48,7 @@ Some formats are routed away from the browser on purpose. `decoder_for` at `src-
 - HEVC and MPEG-2 video: lines 45-47.
 - AC3 and EAC3 audio: lines 48-50.
 
-Native means the copied desktop libmpv player. This build has no libmpv and no native player surface on the web server: the native open and command calls exist in the frontend (`player_native_open` at `src/lib/api.ts:1991` and `player_native_command` at `src/lib/api.ts:2001`) but dispatch has no arm for them, so they fall through the `NOT_IMPLEMENTED` catch-all at `src-tauri/src/server/dispatch.rs:76`. A search of `src-tauri/Cargo.toml` in this session found no mpv dependency. Native-routed formats therefore cannot play in web mode today, even if a plan for one were produced.
+A native-routed source is decoded by the server mpv player in one process, encoded to HLS with H.264 and AAC, and delivered to the existing hls.js player. The browser plan carries only a same-origin playlist path. Rust writes every mpv option, mpv reads only a loopback input URL with a per-session token, and the playlist and segment routes require the same signed-in Remote-User that owns the session. The original slice 20 state, before this path existed, was that native open and command calls had no dispatch arm and the server had no mpv dependency. That state is kept here as history: native-routed formats could not play in web mode then. The new path and its limits are recorded in `docs/LIBMPV-NATIVE-PLAYBACK.md`.
 
 ## Why the test-only packs cannot be used through the web API today
 

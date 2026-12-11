@@ -28,7 +28,7 @@ RUN cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 # Stage 3: runtime.
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg mpv \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 marquee \
     && useradd --system --uid 10001 --gid marquee --home-dir /app --no-create-home marquee

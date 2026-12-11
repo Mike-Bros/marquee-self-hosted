@@ -49,9 +49,10 @@ pub struct AppInfo {
 pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -> AppResult<Value> {
     let args = normalize_args(request.args);
     let subject = subject.to_string();
+    let subject_for_scope = subject.clone();
     let scope: Scope = state
         .db
-        .run(move |conn| scoped::resolve_or_claim(conn, &subject))
+        .run(move |conn| scoped::resolve_or_claim(conn, &subject_for_scope))
         .await?;
     match request.command.as_str() {
         "app_info" => to_value(app_info(state)),
@@ -72,7 +73,8 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "providers_list" => to_value(providers_list(state, scope).await?),
         "title_detail" => to_value(title_detail(state, scope, &args).await?),
         "season_detail" => to_value(season_detail(state, scope, &args).await?),
-        "player_source" => to_value(player_source(state, scope, &args).await?),
+        "player_source" => to_value(player_source(state, scope, &subject, &args).await?),
+        "player_native_close" => to_value(player_native_close(state, &subject, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -879,12 +881,29 @@ async fn season_detail(state: &AppState, scope: Scope, args: &Value) -> AppResul
 
 /// Resolve a built-in playback plan by title id. The plan itself is shared
 /// metadata from the copied core; only the default quality preference is the
-/// caller's own scoped setting. The WebView never supplies a URL.
-async fn player_source(state: &AppState, scope: Scope, args: &Value) -> AppResult<PlaybackPlan> {
+/// caller's own scoped setting. The WebView never supplies a URL. A
+/// native-routed variant is replaced with a server session and a same-origin
+/// HLS playlist URL; the upstream address stays on the server.
+async fn player_source(
+    state: &AppState,
+    scope: Scope,
+    subject: &str,
+    args: &Value,
+) -> AppResult<PlaybackPlan> {
     let title_id = required_string(args, "titleId")?;
     let settings = state
         .db
         .run(move |conn| scoped::settings_get(conn, scope))
         .await?;
-    crate::player::plan_for_title_with_quality(&title_id, &settings.default_quality)
+    let mut plan =
+        crate::player::plan_for_title_with_quality(&title_id, &settings.default_quality)?;
+    state.native.prepare_plan(subject, &mut plan)?;
+    Ok(plan)
+}
+
+/// Stop one native session owned by the caller. The web player relies on the
+/// idle reaper, but this command gives a caller an explicit cleanup path.
+async fn player_native_close(state: &AppState, subject: &str, args: &Value) -> AppResult<()> {
+    let session_id = required_string(args, "sessionId")?;
+    state.native.stop_owned(subject, &session_id)
 }

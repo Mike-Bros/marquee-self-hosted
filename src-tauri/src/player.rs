@@ -9,6 +9,11 @@ use crate::error::{AppError, AppResult};
 /// `BUILTIN_SOURCES` can produce a plan; nothing from the WebView is opened.
 pub const NIGHT_OF_THE_LIVING_DEAD_ID: &str = "builtin:night-of-the-living-dead-1968";
 
+/// A generated, CC0 test-pattern MKV compiled into the server binary. It is the
+/// first end-to-end proof of the server-side native route and carries no
+/// third-party content.
+pub const NATIVE_SAMPLE_ID: &str = "builtin:native-sample";
+
 const ARCHIVE_ITEM_PAGE: &str = "https://archive.org/details/night-of-the-living-dead-1968_202508";
 const ARCHIVE_POSTER: &str =
     "https://archive.org/download/night-of-the-living-dead-1968_202508/night-of-the-living-dead-1968_202508.thumbs/Night%20of%20the%20Living%20Dead%201968_000475.jpg";
@@ -173,6 +178,7 @@ struct BuiltinSource {
     year: i64,
     url: &'static str,
     kind: PlaybackKind,
+    decoder: PlaybackDecoder,
     duration_sec: i64,
     poster: &'static str,
     subtitles: &'static [(&'static str, &'static str, &'static str)],
@@ -190,6 +196,7 @@ const BUILTIN_SOURCES: &[BuiltinSource] = &[
         year: 1968,
         url: "https://archive.org/download/night-of-the-living-dead-1968_202508/Night%20of%20the%20Living%20Dead%201968.mp4",
         kind: PlaybackKind::Mp4,
+        decoder: PlaybackDecoder::Web,
         duration_sec: 5717,
         poster: ARCHIVE_POSTER,
         subtitles: &[],
@@ -205,6 +212,7 @@ const BUILTIN_SOURCES: &[BuiltinSource] = &[
         year: 2010,
         url: "https://media.w3.org/2010/05/sintel/trailer.mp4",
         kind: PlaybackKind::Mp4,
+        decoder: PlaybackDecoder::Web,
         duration_sec: 52,
         poster: "",
         subtitles: &[],
@@ -220,6 +228,7 @@ const BUILTIN_SOURCES: &[BuiltinSource] = &[
         year: 0,
         url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
         kind: PlaybackKind::Mp4,
+        decoder: PlaybackDecoder::Web,
         duration_sec: 30,
         poster: "",
         subtitles: &[],
@@ -228,6 +237,22 @@ const BUILTIN_SOURCES: &[BuiltinSource] = &[
         license_url: "https://creativecommons.org/publicdomain/zero/1.0/",
         source_page: "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/video",
         source_name: "MDN Web Docs",
+    },
+    BuiltinSource {
+        title_id: NATIVE_SAMPLE_ID,
+        title: "Native playback sample",
+        year: 2026,
+        url: "native:fixture",
+        kind: PlaybackKind::Mkv,
+        decoder: PlaybackDecoder::Native,
+        duration_sec: 8,
+        poster: "",
+        subtitles: &[],
+        headers: &[],
+        license_label: "CC0 1.0 · Generated test pattern",
+        license_url: "https://creativecommons.org/publicdomain/zero/1.0/",
+        source_page: "https://creativecommons.org/publicdomain/zero/1.0/",
+        source_name: "Marquee Self-Hosted",
     },
 ];
 
@@ -257,7 +282,6 @@ pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<P
             )
         })?;
 
-    validate_https_url(source.url, "The playback link", MEDIA_HOSTS)?;
     if !source.poster.is_empty() {
         validate_https_url(source.poster, "The poster link", MEDIA_HOSTS)?;
     }
@@ -267,6 +291,15 @@ pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<P
         return Err(AppError::playback_rejected(
             "The built-in source has no valid duration.",
         ));
+    }
+    if source.decoder == PlaybackDecoder::Native {
+        if source.url != "native:fixture" {
+            return Err(AppError::playback_rejected(
+                "The built-in native source has an invalid fixture address.",
+            ));
+        }
+    } else {
+        validate_https_url(source.url, "The playback link", MEDIA_HOSTS)?;
     }
 
     let subtitles = source
@@ -316,8 +349,13 @@ pub fn plan_for_title_with_quality(title_id: &str, quality: &str) -> AppResult<P
         label: "Original".to_string(),
         url: source.url.to_string(),
         kind: source.kind,
-        decoder: PlaybackDecoder::Web,
-        format: None,
+        decoder: source.decoder,
+        format: (source.decoder == PlaybackDecoder::Native).then(|| PlaybackFormatHint {
+            container: Some("mkv".to_string()),
+            video_codec: Some("h264".to_string()),
+            audio_codec: Some("aac".to_string()),
+            confidence: FormatConfidence::Known,
+        }),
         native_session_id: None,
         height: None,
         bitrate: None,
@@ -631,19 +669,44 @@ mod tests {
 
     #[test]
     fn every_builtin_source_resolves_to_a_safe_https_plan() {
-        assert_eq!(BUILTIN_SOURCES.len(), 3);
+        assert_eq!(BUILTIN_SOURCES.len(), 4);
         for source in BUILTIN_SOURCES {
             let plan = plan_for_title(source.title_id).expect("built-in plan");
             assert_eq!(plan.title_id, source.title_id);
-            assert_eq!(plan.kind, PlaybackKind::Mp4);
-            assert!(plan.url.starts_with("https://"));
+            assert_eq!(plan.kind, source.kind);
             assert!(plan.duration_sec > 0);
+            if source.decoder == PlaybackDecoder::Native {
+                assert_eq!(plan.url, "native:fixture");
+                assert_eq!(plan.variants[0].decoder, PlaybackDecoder::Native);
+                assert_eq!(
+                    plan.variants[0]
+                        .format
+                        .as_ref()
+                        .and_then(|format| format.container.as_deref()),
+                    Some("mkv")
+                );
+                continue;
+            }
+            assert!(plan.url.starts_with("https://"));
             validate_https_url(&plan.url, "The playback link", MEDIA_HOSTS).expect("media link");
             if !plan.poster.is_empty() {
                 validate_https_url(&plan.poster, "The poster link", MEDIA_HOSTS)
                     .expect("poster link");
             }
         }
+    }
+
+    #[test]
+    fn native_sample_plan_is_native_until_the_server_rewrites_it() {
+        let plan = plan_for_title(NATIVE_SAMPLE_ID).expect("native sample plan");
+        assert_eq!(plan.kind, PlaybackKind::Mkv);
+        assert_eq!(plan.variants.len(), 1);
+        assert_eq!(plan.variants[0].decoder, PlaybackDecoder::Native);
+        assert_eq!(plan.variants[0].url, "native:fixture");
+        assert!(plan.variants[0].native_session_id.is_none());
+        assert_eq!(plan.duration_sec, 8);
+        assert!(plan.headers.is_empty());
+        assert!(plan.subtitles.is_empty());
     }
 
     #[test]

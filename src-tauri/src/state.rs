@@ -9,6 +9,7 @@ use crate::jellyfin::service::JellyfinService;
 use crate::plex::service::PlexService;
 use crate::proxy::ProxyManager;
 use crate::security::keyring::{read_tmdb_key, Credential, KeyKind};
+use crate::server::native_player::NativePlayback;
 use crate::stremio::service::StremioService;
 use crate::tmdb::service::TmdbService;
 
@@ -22,6 +23,7 @@ pub struct AppState {
     pub proxy: ProxyManager,
     pub pstream_proxy: Arc<PstreamProxy>,
     pub images: ImageCache,
+    pub native: NativePlayback,
     pub version: &'static str,
 }
 
@@ -64,6 +66,7 @@ impl AppState {
             proxy: ProxyManager::same_origin(),
             pstream_proxy: Arc::new(PstreamProxy::without_loopback_listener()),
             images,
+            native: NativePlayback::from_env(),
             version,
         })
     }
