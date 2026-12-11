@@ -13,7 +13,7 @@ use crate::anilist::{AniListClient, AnimeMapping, LocalAnime};
 use crate::db;
 use crate::db::anime_map;
 use crate::db::extensions::{ExtensionLogRow, ExtensionRow};
-use crate::db::scoped::Scope;
+use crate::db::scoped::{Scope, MAINTENANCE_TENANT_ID};
 use crate::db::Db;
 use crate::domain::{ExtVerifyInput, ExtVerifyResult, ExtVerifyRow, ProgressSummary};
 use crate::error::{AppError, AppResult};
@@ -452,7 +452,7 @@ impl ExtensionService {
     pub async fn list(&self) -> AppResult<Vec<ExtensionInfo>> {
         self.db
             .run(|conn| {
-                let mut rows = db::extensions::list(conn)?;
+                let mut rows = db::extensions::list(conn, MAINTENANCE_TENANT_ID)?;
                 // Builtin rows stay first, as the database returns them. The
                 // rest keep their stored order except the preferred sources,
                 // which lead so the picker and autoplay try them first. Anime
@@ -488,7 +488,7 @@ impl ExtensionService {
         let id = package.manifest.id.clone();
         let existing = self
             .db
-            .run(move |conn| db::extensions::get(conn, &id))
+            .run(move |conn| db::extensions::get(conn, MAINTENANCE_TENANT_ID, &id))
             .await?;
         let token = self.pending.insert(
             bytes.clone(),
@@ -518,6 +518,7 @@ impl ExtensionService {
             .run(move |conn| {
                 let row = db::extensions::install_community(
                     conn,
+                    MAINTENANCE_TENANT_ID,
                     &package.manifest,
                     &package.code,
                     &package.code_sha256(),
@@ -531,7 +532,7 @@ impl ExtensionService {
         self.db
             .run({
                 let id = extension_id.clone();
-                move |conn| db::extensions::remove_community(conn, &id)
+                move |conn| db::extensions::remove_community(conn, MAINTENANCE_TENANT_ID, &id)
             })
             .await?;
         // A removed package must never keep serving cached probe results.
@@ -643,17 +644,25 @@ impl ExtensionService {
             let log_line = log_line.to_string();
             self.db
                 .run(move |conn| {
-                    let existing = db::extensions::get(conn, &manifest_clone.id)?;
+                    let existing =
+                        db::extensions::get(conn, MAINTENANCE_TENANT_ID, &manifest_clone.id)?;
                     let row = db::extensions::install_community(
                         conn,
+                        MAINTENANCE_TENANT_ID,
                         &manifest_clone,
                         &code_clone,
                         &code_sha_clone,
                     )?;
                     if existing.is_none() {
-                        db::extensions::set_enabled(conn, &row.id, false)?;
+                        db::extensions::set_enabled(conn, MAINTENANCE_TENANT_ID, &row.id, false)?;
                     }
-                    db::extensions::insert_log(conn, &row.id, "info", &log_line)?;
+                    db::extensions::insert_log(
+                        conn,
+                        MAINTENANCE_TENANT_ID,
+                        &row.id,
+                        "info",
+                        &log_line,
+                    )?;
                     Ok::<_, AppError>(())
                 })
                 .await?;
@@ -731,18 +740,21 @@ impl ExtensionService {
             let code_sha_clone = code_sha.clone();
             self.db
                 .run(move |conn| {
-                    let existing = db::extensions::get(conn, &manifest_clone.id)?;
+                    let existing =
+                        db::extensions::get(conn, MAINTENANCE_TENANT_ID, &manifest_clone.id)?;
                     let row = db::extensions::install_community(
                         conn,
+                        MAINTENANCE_TENANT_ID,
                         &manifest_clone,
                         &code_clone,
                         &code_sha_clone,
                     )?;
                     if existing.is_none() {
-                        db::extensions::set_enabled(conn, &row.id, false)?;
+                        db::extensions::set_enabled(conn, MAINTENANCE_TENANT_ID, &row.id, false)?;
                     }
                     db::extensions::insert_log(
                         conn,
+                        MAINTENANCE_TENANT_ID,
                         &row.id,
                         "info",
                         "CloudStream row installed disabled by default.",
@@ -769,11 +781,11 @@ impl ExtensionService {
     pub async fn toggle(&self, extension_id: String, enabled: bool) -> AppResult<ExtensionInfo> {
         self.db
             .run(move |conn| {
-                if db::extensions::get(conn, &extension_id)?.is_none() {
+                if db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?.is_none() {
                     return Err(AppError::not_found("That extension is not installed."));
                 }
-                db::extensions::set_enabled(conn, &extension_id, enabled)?;
-                let row = db::extensions::get(conn, &extension_id)?
+                db::extensions::set_enabled(conn, MAINTENANCE_TENANT_ID, &extension_id, enabled)?;
+                let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
                     .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
                 Ok(info_from_row(&row))
             })
@@ -788,7 +800,12 @@ impl ExtensionService {
         self.db
             .run(move |conn| {
                 ensure_exists(conn, &extension_id)?;
-                let rows = db::extensions::list_logs(conn, &extension_id, limit.unwrap_or(50))?;
+                let rows = db::extensions::list_logs(
+                    conn,
+                    MAINTENANCE_TENANT_ID,
+                    &extension_id,
+                    limit.unwrap_or(50),
+                )?;
                 Ok(rows.into_iter().map(log_from_row).collect())
             })
             .await
@@ -1043,7 +1060,7 @@ impl ExtensionService {
         }
         let row = self
             .db
-            .run(move |conn| db::extensions::get(conn, &extension_id))
+            .run(move |conn| db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id))
             .await?
             .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
         if !row.enabled {
@@ -1084,7 +1101,7 @@ impl ExtensionService {
             .run({
                 let extension_id = extension_id.clone();
                 move |conn| {
-                    let row = db::extensions::get(conn, &extension_id)?
+                    let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
                         .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
                     if !row.enabled {
                         return Err(AppError::extension_disabled());
@@ -1460,7 +1477,7 @@ impl ExtensionService {
         let id = extension_id.clone();
         self.db
             .run(move |conn| -> AppResult<()> {
-                let row = db::extensions::get(conn, &id)?
+                let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &id)?
                     .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
                 if !row.enabled {
                     return Err(AppError::extension_disabled());
@@ -1552,7 +1569,7 @@ impl ExtensionService {
             })?;
             let stored_imdb: Option<String> = None;
             let _ = stored_imdb;
-            let row = db::extensions::get(conn, &extension_id)?
+            let row = db::extensions::get(conn, MAINTENANCE_TENANT_ID, &extension_id)?
                 .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
             let _ = row;
             let episode_id = if media_type == "series" {
@@ -2213,7 +2230,7 @@ fn log_from_row(row: ExtensionLogRow) -> ExtensionLogEntry {
 }
 
 fn ensure_exists(conn: &rusqlite::Connection, id: &str) -> AppResult<()> {
-    if db::extensions::get(conn, id)?.is_none() {
+    if db::extensions::get(conn, MAINTENANCE_TENANT_ID, id)?.is_none() {
         return Err(AppError::not_found("That extension is not installed."));
     }
     Ok(())
@@ -2221,7 +2238,7 @@ fn ensure_exists(conn: &rusqlite::Connection, id: &str) -> AppResult<()> {
 
 fn load_package(db: &Db, id: &str) -> AppResult<ExtPackage> {
     let row = db
-        .with_conn(|conn| db::extensions::get(conn, id))?
+        .with_conn(|conn| db::extensions::get(conn, MAINTENANCE_TENANT_ID, id))?
         .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
     if !row.enabled {
         return Err(AppError::extension_disabled());
@@ -2268,7 +2285,9 @@ fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
     let health = match output {
         Ok(output) => {
             let (ok, message) = result::validate_health_value(&output.value);
-            let _ = db.with_conn(|conn| db::extensions::record_health(conn, id, ok, &message));
+            let _ = db.with_conn(|conn| {
+                db::extensions::record_health(conn, MAINTENANCE_TENANT_ID, id, ok, &message)
+            });
             ExtensionHealth {
                 extension_id: id.to_string(),
                 ok,
@@ -2279,7 +2298,9 @@ fn health_blocking(db: &Db, id: &str) -> AppResult<ExtensionHealth> {
         }
         Err(error) => {
             let message = error.message.clone();
-            let _ = db.with_conn(|conn| db::extensions::record_health(conn, id, false, &message));
+            let _ = db.with_conn(|conn| {
+                db::extensions::record_health(conn, MAINTENANCE_TENANT_ID, id, false, &message)
+            });
             ExtensionHealth {
                 extension_id: id.to_string(),
                 ok: false,
@@ -2313,8 +2334,14 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
     ) {
         Ok(output) => output,
         Err(error) => {
-            let _ =
-                db.with_conn(|conn| db::extensions::set_last_error(conn, id, Some(&error.message)));
+            let _ = db.with_conn(|conn| {
+                db::extensions::set_last_error(
+                    conn,
+                    MAINTENANCE_TENANT_ID,
+                    id,
+                    Some(&error.message),
+                )
+            });
             return Err(error);
         }
     };
@@ -2380,7 +2407,8 @@ fn run_blocking(db: &Db, id: &str, op: ExtensionOp, args: Value) -> AppResult<Ex
         }
     }
 
-    let _ = db.with_conn(|conn| db::extensions::set_last_error(conn, id, None));
+    let _ =
+        db.with_conn(|conn| db::extensions::set_last_error(conn, MAINTENANCE_TENANT_ID, id, None));
     Ok(run)
 }
 
@@ -2398,19 +2426,28 @@ struct DbStorage {
 
 impl ExtStorage for DbStorage {
     fn get(&self, key: &str) -> AppResult<Option<String>> {
-        self.db
-            .with_conn(|conn| db::extensions::storage_get(conn, &self.extension_id, key))
+        self.db.with_conn(|conn| {
+            db::extensions::storage_get(conn, MAINTENANCE_TENANT_ID, &self.extension_id, key)
+        })
     }
 
     fn set(&self, key: &str, value: &str) -> AppResult<()> {
         self.db.with_conn(|conn| {
-            db::extensions::storage_set(conn, &self.extension_id, key, value, self.limit_kb)
+            db::extensions::storage_set(
+                conn,
+                MAINTENANCE_TENANT_ID,
+                &self.extension_id,
+                key,
+                value,
+                self.limit_kb,
+            )
         })
     }
 
     fn remove(&self, key: &str) -> AppResult<()> {
-        self.db
-            .with_conn(|conn| db::extensions::storage_remove(conn, &self.extension_id, key))
+        self.db.with_conn(|conn| {
+            db::extensions::storage_remove(conn, MAINTENANCE_TENANT_ID, &self.extension_id, key)
+        })
     }
 }
 
@@ -2421,9 +2458,15 @@ struct DbLogger {
 
 impl ExtLogger for DbLogger {
     fn log(&self, level: &str, message: &str) {
-        let _ = self
-            .db
-            .with_conn(|conn| db::extensions::insert_log(conn, &self.extension_id, level, message));
+        let _ = self.db.with_conn(|conn| {
+            db::extensions::insert_log(
+                conn,
+                MAINTENANCE_TENANT_ID,
+                &self.extension_id,
+                level,
+                message,
+            )
+        });
     }
 }
 
@@ -2700,7 +2743,14 @@ globalThis.marquee = {
         service
             .db
             .with_conn(|conn| {
-                db::extensions::storage_set(conn, &installed.id, "saved", "value", 128)
+                db::extensions::storage_set(
+                    conn,
+                    MAINTENANCE_TENANT_ID,
+                    &installed.id,
+                    "saved",
+                    "value",
+                    128,
+                )
             })
             .expect("storage");
         service
@@ -2741,7 +2791,9 @@ globalThis.marquee = {
         assert!(!updated.enabled, "an update keeps the user's enabled flag");
         let stored = service
             .db
-            .with_conn(|conn| db::extensions::storage_get(conn, &updated.id, "saved"))
+            .with_conn(|conn| {
+                db::extensions::storage_get(conn, MAINTENANCE_TENANT_ID, &updated.id, "saved")
+            })
             .expect("storage get");
         assert_eq!(stored.as_deref(), Some("value"));
     }
@@ -2754,7 +2806,14 @@ globalThis.marquee = {
         service
             .db
             .with_conn(|conn| {
-                db::extensions::storage_set(conn, &installed.id, "saved", "value", 128)
+                db::extensions::storage_set(
+                    conn,
+                    MAINTENANCE_TENANT_ID,
+                    &installed.id,
+                    "saved",
+                    "value",
+                    128,
+                )
             })
             .expect("storage");
 
@@ -3111,7 +3170,14 @@ globalThis.marquee = {
         let service = service();
         service
             .db
-            .with_conn(|conn| db::extensions::set_enabled(conn, builtin::PUBLIC_DOMAIN_ID, false))
+            .with_conn(|conn| {
+                db::extensions::set_enabled(
+                    conn,
+                    MAINTENANCE_TENANT_ID,
+                    builtin::PUBLIC_DOMAIN_ID,
+                    false,
+                )
+            })
             .expect("disable");
         let error = service
             .run(

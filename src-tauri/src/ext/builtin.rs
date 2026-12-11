@@ -24,11 +24,25 @@ pub fn sample_package() -> AppResult<ExtPackage> {
     })
 }
 
-/// Seed the compiled-in extension before commands can see it. The code is
-/// stored in SQLite, never read from a user-writable path at run time. An
-/// existing row keeps its enabled flag; the code and manifest refresh with the
-/// app.
+/// Seed the compiled-in extension in every existing tenant before commands
+/// can see it. The code is stored in SQLite, never read from a user-writable
+/// path at run time. An existing row keeps its enabled flag; the code and
+/// manifest refresh with the app.
 pub fn install(conn: &Connection) -> AppResult<()> {
+    let mut statement = conn.prepare("SELECT id FROM tenants ORDER BY id")?;
+    let tenants = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for tenant_id in tenants {
+        install_for_tenant(conn, tenant_id)?;
+    }
+    Ok(())
+}
+
+/// Seed the compiled-in extension in one tenant. Claim and join call this for
+/// a tenant created after startup, so every person gets the same built-in set.
+pub fn install_for_tenant(conn: &Connection, tenant_id: i64) -> AppResult<()> {
     let package = sample_package()?;
     if package.manifest.id != PUBLIC_DOMAIN_ID {
         return Err(crate::error::AppError::extension_invalid(
@@ -37,6 +51,7 @@ pub fn install(conn: &Connection) -> AppResult<()> {
     }
     crate::db::extensions::install_builtin(
         conn,
+        tenant_id,
         &package.manifest,
         &package.code,
         &package.code_sha256(),

@@ -147,6 +147,7 @@ fn claim_owner(conn: &Connection, subject: &str) -> AppResult<Scope> {
         rusqlite::params![tenant_id, user_id, now],
     )?;
     adopt_maintenance_rows(conn, user_id, tenant_id)?;
+    crate::ext::builtin::install_for_tenant(conn, tenant_id)?;
     Ok(Scope { user_id, tenant_id })
 }
 
@@ -167,12 +168,17 @@ fn join_member(conn: &Connection, subject: &str) -> AppResult<Scope> {
         "INSERT INTO tenant_members (tenant_id, user_id, created_at) VALUES (?1, ?2, ?3)",
         rusqlite::params![tenant_id, user_id, now],
     )?;
+    crate::ext::builtin::install_for_tenant(conn, tenant_id)?;
     Ok(Scope { user_id, tenant_id })
 }
 
 /// Move pre-identity rows into the first owner's scope. The reserved
 /// maintenance rows stay in place for the maintenance code that keeps using
 /// them, but the copied data becomes visible to the person who claimed it.
+///
+/// Extensions and their storage are not adopted: a package id is now owned per
+/// tenant, the owner already gets a seeded built-in row on claim, and moving
+/// the maintenance rows could collide with it under (tenant_id, id).
 fn adopt_maintenance_rows(conn: &Connection, user_id: i64, tenant_id: i64) -> AppResult<()> {
     conn.execute(
         "UPDATE settings SET user_id = ?1 WHERE user_id = ?2",
@@ -184,8 +190,6 @@ fn adopt_maintenance_rows(conn: &Connection, user_id: i64, tenant_id: i64) -> Ap
         "history",
         "media_servers",
         "media_playback",
-        "extensions",
-        "extension_storage",
         "stremio_addons",
     ] {
         // Table names are the fixed list above, never caller input.
@@ -476,6 +480,113 @@ pub fn extension_get(
         )
         .optional()?;
     Ok(row)
+}
+
+/// The caller's extension row or a not found error. Cross-tenant targets take
+/// the same not found path as a missing package.
+fn require_extension(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+) -> AppResult<ExtensionRow> {
+    extension_get(conn, scope, extension_id)?
+        .ok_or_else(|| AppError::not_found("That extension is not installed."))
+}
+
+/// Toggle one extension in the caller's tenant and return the updated row.
+pub fn extension_set_enabled(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    enabled: bool,
+) -> AppResult<ExtensionRow> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::set_enabled(conn, scope.tenant_id, extension_id, enabled)?;
+    require_extension(conn, scope, extension_id)
+}
+
+/// Remove one community extension from the caller's tenant. The built-in row
+/// is protected and a cross-tenant id answers as not found.
+pub fn extension_remove_community(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+) -> AppResult<()> {
+    crate::db::extensions::remove_community(conn, scope.tenant_id, extension_id)
+}
+
+pub fn extension_storage_get(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    key: &str,
+) -> AppResult<Option<String>> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::storage_get(conn, scope.tenant_id, extension_id, key)
+}
+
+pub fn extension_storage_set(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    key: &str,
+    value: &str,
+    limit_kb: u32,
+) -> AppResult<()> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::storage_set(conn, scope.tenant_id, extension_id, key, value, limit_kb)
+}
+
+pub fn extension_storage_remove(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    key: &str,
+) -> AppResult<()> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::storage_remove(conn, scope.tenant_id, extension_id, key)
+}
+
+pub fn extension_list_logs(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    limit: u32,
+) -> AppResult<Vec<crate::db::extensions::ExtensionLogRow>> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::list_logs(conn, scope.tenant_id, extension_id, limit)
+}
+
+pub fn extension_insert_log(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    level: &str,
+    message: &str,
+) -> AppResult<()> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::insert_log(conn, scope.tenant_id, extension_id, level, message)
+}
+
+pub fn extension_set_last_error(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    message: Option<&str>,
+) -> AppResult<()> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::set_last_error(conn, scope.tenant_id, extension_id, message)
+}
+
+pub fn extension_record_health(
+    conn: &Connection,
+    scope: Scope,
+    extension_id: &str,
+    ok: bool,
+    message: &str,
+) -> AppResult<()> {
+    require_extension(conn, scope, extension_id)?;
+    crate::db::extensions::record_health(conn, scope.tenant_id, extension_id, ok, message)
 }
 
 pub fn continue_list(
@@ -1251,6 +1362,7 @@ mod tests {
     use super::*;
     use crate::db::catalog::upsert_detail;
     use crate::db::Db;
+    use crate::ext::builtin;
     use crate::tmdb::models::MovieDetailRaw;
     use crate::tmdb::normalize::normalize_movie_detail;
 
@@ -1728,12 +1840,99 @@ mod tests {
         );
         db.with_conn(|conn| {
             let rows = extensions_list(conn, alice)?;
+            assert_eq!(rows.len(), 2, "the seeded builtin plus alice's package");
+            assert!(rows.iter().any(|row| row.id == "app.marquee.alice"));
+            assert!(rows
+                .iter()
+                .any(|row| row.id == builtin::PUBLIC_DOMAIN_ID && row.trust == "builtin"));
+            let rows = extensions_list(conn, bob)?;
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].id, "app.marquee.alice");
-            assert!(extensions_list(conn, bob)?.is_empty());
+            assert_eq!(rows[0].id, builtin::PUBLIC_DOMAIN_ID);
             Ok(())
         })
         .expect("extension scope");
+    }
+
+    #[test]
+    fn builtin_rows_are_seeded_per_tenant_and_toggle_independently() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        db.with_conn(|conn| {
+            for scope in [alice, bob] {
+                let row = extension_get(conn, scope, builtin::PUBLIC_DOMAIN_ID)?
+                    .expect("every tenant has the builtin");
+                assert!(row.enabled);
+            }
+            let toggled = extension_set_enabled(conn, alice, builtin::PUBLIC_DOMAIN_ID, false)?;
+            assert!(!toggled.enabled);
+            assert!(
+                extension_get(conn, bob, builtin::PUBLIC_DOMAIN_ID)?
+                    .expect("bob row")
+                    .enabled,
+                "alice disabling her copy must not disable bob's"
+            );
+            let rows: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM extensions WHERE id = ?1",
+                [builtin::PUBLIC_DOMAIN_ID],
+                |row| row.get(0),
+            )?;
+            assert_eq!(rows, 2, "the same package id is owned by two tenants");
+            Ok(())
+        })
+        .expect("builtin tenancy");
+    }
+
+    #[test]
+    fn extension_operations_never_cross_a_tenant() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        let id = "app.marquee.alice";
+        seed_extension_row(&db, alice.tenant_id, id, "Alice Pack", "code", "{}");
+        db.with_conn(|conn| {
+            extension_storage_set(conn, alice, id, "cursor", "abc", 128)?;
+            extension_insert_log(conn, alice, id, "info", "alice log")?;
+
+            assert!(extension_get(conn, bob, id)?.is_none());
+            let error = extension_set_enabled(conn, bob, id, false).expect_err("no toggle");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            let error =
+                extension_storage_set(conn, bob, id, "cursor", "x", 128).expect_err("no set");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            let error = extension_storage_get(conn, bob, id, "cursor").expect_err("no get");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            let error = extension_insert_log(conn, bob, id, "info", "x").expect_err("no log");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            let error = extension_list_logs(conn, bob, id, 10).expect_err("no logs");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+            let error = extension_remove_community(conn, bob, id).expect_err("no remove");
+            assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+
+            // The raw tenant-bound statements answer with no rows as well.
+            assert!(crate::db::extensions::get(conn, bob.tenant_id, id)?.is_none());
+            assert!(crate::db::extensions::list_logs(conn, bob.tenant_id, id, 10)?.is_empty());
+            assert!(
+                crate::db::extensions::storage_get(conn, bob.tenant_id, id, "cursor")?.is_none()
+            );
+
+            assert!(extension_get(conn, alice, id)?.is_some());
+            assert_eq!(
+                extension_storage_get(conn, alice, id, "cursor")?.as_deref(),
+                Some("abc")
+            );
+            assert_eq!(extension_list_logs(conn, alice, id, 10)?.len(), 1);
+            extension_remove_community(conn, alice, id)?;
+            assert!(extension_get(conn, alice, id)?.is_none());
+            let storage: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM extension_storage WHERE extension_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(storage, 0, "storage cascades with the removed extension");
+            Ok(())
+        })
+        .expect("extension tenancy");
     }
 
     #[test]
@@ -1826,6 +2025,11 @@ mod tests {
 
         db.with_conn(|conn| {
             let rows = extensions_list(conn, alice)?;
+            assert_eq!(rows.len(), 2, "the seeded builtin plus the leaky package");
+            let rows = rows
+                .into_iter()
+                .filter(|row| row.id == "app.marquee.leaky")
+                .collect::<Vec<_>>();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].code_text()?, code, "the real code is read");
             assert_eq!(rows[0].manifest_json, manifest, "the real manifest is read");

@@ -67,7 +67,7 @@ All checks were run in this session on 2026-12-10 against the sibling files:
 
 ## Phase 1a: extension_list web API
 
-Status as of 2026-12-10. The owner accepted all five decisions of the extension web API plan (plan `654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) on 2026-12-10, recorded in project knowledge note `6bd7bd29-3085-4655-a7bb-9b4f23129e3e`. Phase 1a is scoped to `extension_list` only: no built-in seeding, no migration, no extension stream route and no new loopback listener. The other four decisions remain planned, not done.
+Status as of 2026-12-10. The owner accepted all five decisions of the extension web API plan (plan `654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) on 2026-12-10, recorded in project knowledge note `6bd7bd29-3085-4655-a7bb-9b4f23129e3e`. Phase 1a was scoped to `extension_list` only: no built-in seeding, no migration, no extension stream route and no new loopback listener. The other four decisions were still planned at Phase 1a acceptance; Phase 1b below records the tenancy and built-in seeding slice that followed.
 
 What changed:
 
@@ -84,3 +84,36 @@ Verification and limits:
 - Reviewer gate on the final diff: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean, `cargo test` 585 passed, 0 failed, 3 ignored, `git diff --check` clean.
 - Not verified: no live browser run in this slice, and no per-command live probe of the 501 names beyond the dispatch fallthrough. No real movie was played through an extension in this slice.
 - Nothing needs to change on the desktop end.
+
+## Phase 1b: extension tenancy and per-tenant built-ins
+
+Status as of 2026-12-10. This is the next slice of the same plan (`654d0ea3-8593-49f8-bda3-4a3f4abaf8aa`) and the same owner decision note (`6bd7bd29-3085-4655-a7bb-9b4f23129e3e`). The owner accepted all five decisions; decision 2 is a built-in row per tenant in a new migration. A SubQ worker implemented Phase 1b and Muse Ember reviewed and accepted it with no fix required, for writeback and local commit.
+
+### Migration 0010
+
+- New migration `src-tauri/migrations/0010_extension_tenancy.sql`, registered in `src-tauri/src/db/migrations.rs` as version 10. Migrations 0001 to 0009 were not edited.
+- `extensions` is rebuilt with `PRIMARY KEY (tenant_id, id)` and no `UNIQUE (id)`, so two tenants can own the same package id.
+- `extension_storage` and `extension_logs` are rebuilt with composite foreign keys to `(tenant_id, id)`, and the log index is tenant-first: `(tenant_id, extension_id, created_at DESC)`.
+- A built-in row is seeded per tenant from one canonical copy where the tenant is missing that package id. A tenant that already owns the id keeps its row and its enabled flag.
+
+### Code changes
+
+- `db::extensions` (`install_builtin`, `install_community`, `list`, `get`, `set_enabled`, `remove_community`, `set_last_error`, `record_health`, `storage_get`, `storage_set`, `storage_remove`, `insert_log`, `list_logs`) binds `tenant_id` in the same statement as the row id. Both installs use `ON CONFLICT(tenant_id, id)`.
+- `db::scoped` adds tenant-bound wrappers for the extension row, toggle, remove, storage, log, error and health operations. `claim_owner` and `join_member` install the built-ins for the new tenant. `adopt_maintenance_rows` no longer moves `extensions` or `extension_storage`.
+- `ext::builtin::install` loops over existing tenants and `install_for_tenant` seeds one tenant. `ext::service` passes `MAINTENANCE_TENANT_ID` because those web routes remain 501. `list_scoped` is unchanged.
+- The Phase 1a `extension_list` still works. Every other extension, fork and CloudStream command still answers 501.
+- `ProxyManager::same_origin` and `PstreamProxy::without_loopback_listener` were not touched. No new route or loopback listener was added.
+
+### Gate and verification
+
+- Reviewer gate rerun on the final diff: `cargo fmt --check` exit 0, `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 588 passed, 0 failed, 3 ignored, `git diff --check` exit 0.
+- The reviewer also exercised the shipped SQL on real on-disk WAL database files: an upgrade with a disabled source builtin, a builtin source only in tenant 2, and a fresh database. Code and storage values stayed byte identical, foreign keys were clean, and mismatched or duplicate inserts were refused.
+
+### Honest limits
+
+- No production database upgrade through the real server binary.
+- No live HTTP or browser run.
+- Runtime extension paths still use the maintenance tenant until their commands get web routes.
+- Residuals noted by the reviewer, not blockers: orphan storage or log rows whose extension no longer exists are dropped by the migration joins; a newly seeded builtin starts enabled even if the source copy was disabled; `db/library.rs:142` still has a pre-existing unscoped `SELECT id, name FROM extensions` for source labels that is unreachable from the web today and should be threaded with a tenant or removed before anything wires it up.
+
+Nothing needs to change on the desktop end.

@@ -49,6 +49,7 @@ pub struct ExtensionLogRow {
 
 pub fn install_builtin(
     conn: &Connection,
+    tenant_id: i64,
     manifest: &Manifest,
     code: &str,
     code_sha256: &str,
@@ -56,10 +57,10 @@ pub fn install_builtin(
     let now = now_secs();
     conn.execute(
         "INSERT INTO extensions
-           (id, name, version, api_version, kind, manifest_json, code, code_sha256,
-            trust, enabled, storage_kb, installed_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'provider', ?5, ?6, ?7, 'builtin', 1, ?8, ?9, ?9)
-         ON CONFLICT(id) DO UPDATE SET
+           (tenant_id, id, name, version, api_version, kind, manifest_json, code,
+            code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'provider', ?6, ?7, ?8, 'builtin', 1, ?9, ?10, ?10)
+         ON CONFLICT(tenant_id, id) DO UPDATE SET
            name = excluded.name,
            version = excluded.version,
            api_version = excluded.api_version,
@@ -71,6 +72,7 @@ pub fn install_builtin(
            updated_at = excluded.updated_at,
            last_error = NULL",
         rusqlite::params![
+            tenant_id,
             manifest.id,
             manifest.name,
             manifest.version,
@@ -85,26 +87,27 @@ pub fn install_builtin(
     Ok(())
 }
 
-pub fn list(conn: &Connection) -> AppResult<Vec<ExtensionRow>> {
+pub fn list(conn: &Connection, tenant_id: i64) -> AppResult<Vec<ExtensionRow>> {
     let mut statement = conn.prepare(
         "SELECT id, name, version, api_version, manifest_json, code, code_sha256,
                 trust, enabled, storage_kb, installed_at, updated_at, last_error,
                 last_health_at, last_health_ok, last_health_message
          FROM extensions
+         WHERE tenant_id = ?1
          ORDER BY trust = 'builtin' DESC, name COLLATE NOCASE ASC",
     )?;
-    let rows = statement.query_map([], map_row)?;
+    let rows = statement.query_map([tenant_id], map_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-pub fn get(conn: &Connection, id: &str) -> AppResult<Option<ExtensionRow>> {
+pub fn get(conn: &Connection, tenant_id: i64, id: &str) -> AppResult<Option<ExtensionRow>> {
     let row = conn
         .query_row(
             "SELECT id, name, version, api_version, manifest_json, code, code_sha256,
                     trust, enabled, storage_kb, installed_at, updated_at, last_error,
                     last_health_at, last_health_ok, last_health_message
-             FROM extensions WHERE id = ?1",
-            [id],
+             FROM extensions WHERE tenant_id = ?1 AND id = ?2",
+            rusqlite::params![tenant_id, id],
             map_row,
         )
         .optional()?;
@@ -132,10 +135,11 @@ pub(crate) fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionRow>
     })
 }
 
-pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> AppResult<()> {
+pub fn set_enabled(conn: &Connection, tenant_id: i64, id: &str, enabled: bool) -> AppResult<()> {
     conn.execute(
-        "UPDATE extensions SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-        rusqlite::params![id, i64::from(enabled), now_secs()],
+        "UPDATE extensions SET enabled = ?3, updated_at = ?4
+         WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![tenant_id, id, i64::from(enabled), now_secs()],
     )?;
     Ok(())
 }
@@ -145,11 +149,12 @@ pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> AppResult<()> 
 /// row is never overwritten.
 pub fn install_community(
     conn: &Connection,
+    tenant_id: i64,
     manifest: &Manifest,
     code: &str,
     code_sha256: &str,
 ) -> AppResult<ExtensionRow> {
-    if let Some(existing) = get(conn, &manifest.id)? {
+    if let Some(existing) = get(conn, tenant_id, &manifest.id)? {
         if existing.trust == "builtin" {
             return Err(AppError::extension_already_builtin());
         }
@@ -160,10 +165,10 @@ pub fn install_community(
     let now = now_secs();
     conn.execute(
         "INSERT INTO extensions
-           (id, name, version, api_version, kind, manifest_json, code, code_sha256,
-            trust, enabled, storage_kb, installed_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'provider', ?5, ?6, ?7, 'community', 1, ?8, ?9, ?9)
-         ON CONFLICT(id) DO UPDATE SET
+           (tenant_id, id, name, version, api_version, kind, manifest_json, code,
+            code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'provider', ?6, ?7, ?8, 'community', 1, ?9, ?10, ?10)
+         ON CONFLICT(tenant_id, id) DO UPDATE SET
            name = excluded.name,
            version = excluded.version,
            api_version = excluded.api_version,
@@ -178,6 +183,7 @@ pub fn install_community(
            last_health_ok = NULL,
            last_health_message = NULL",
         rusqlite::params![
+            tenant_id,
             manifest.id,
             manifest.name,
             manifest.version,
@@ -189,48 +195,68 @@ pub fn install_community(
             now
         ],
     )?;
-    get(conn, &manifest.id)?.ok_or_else(|| {
+    get(conn, tenant_id, &manifest.id)?.ok_or_else(|| {
         AppError::internal("The installed extension could not be read back from the local store.")
     })
 }
 
 /// Delete a community package. Storage and logs cascade through their foreign
 /// keys. The built-in row is protected.
-pub fn remove_community(conn: &Connection, id: &str) -> AppResult<()> {
-    let row =
-        get(conn, id)?.ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+pub fn remove_community(conn: &Connection, tenant_id: i64, id: &str) -> AppResult<()> {
+    let row = get(conn, tenant_id, id)?
+        .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
     if row.trust == "builtin" {
         return Err(AppError::extension_already_builtin());
     }
-    conn.execute("DELETE FROM extensions WHERE id = ?1", [id])?;
-    Ok(())
-}
-
-pub fn set_last_error(conn: &Connection, id: &str, message: Option<&str>) -> AppResult<()> {
     conn.execute(
-        "UPDATE extensions SET last_error = ?2 WHERE id = ?1",
-        rusqlite::params![id, message],
+        "DELETE FROM extensions WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![tenant_id, id],
     )?;
     Ok(())
 }
 
-pub fn record_health(conn: &Connection, id: &str, ok: bool, message: &str) -> AppResult<()> {
+pub fn set_last_error(
+    conn: &Connection,
+    tenant_id: i64,
+    id: &str,
+    message: Option<&str>,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE extensions SET last_error = ?3 WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![tenant_id, id, message],
+    )?;
+    Ok(())
+}
+
+pub fn record_health(
+    conn: &Connection,
+    tenant_id: i64,
+    id: &str,
+    ok: bool,
+    message: &str,
+) -> AppResult<()> {
     conn.execute(
         "UPDATE extensions
-         SET last_health_at = ?2, last_health_ok = ?3, last_health_message = ?4,
-             last_error = CASE WHEN ?3 = 0 THEN ?4 ELSE NULL END
-         WHERE id = ?1",
-        rusqlite::params![id, now_secs(), i64::from(ok), message],
+         SET last_health_at = ?3, last_health_ok = ?4, last_health_message = ?5,
+             last_error = CASE WHEN ?4 = 0 THEN ?5 ELSE NULL END
+         WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![tenant_id, id, now_secs(), i64::from(ok), message],
     )?;
     Ok(())
 }
 
-pub fn storage_get(conn: &Connection, extension_id: &str, key: &str) -> AppResult<Option<String>> {
+pub fn storage_get(
+    conn: &Connection,
+    tenant_id: i64,
+    extension_id: &str,
+    key: &str,
+) -> AppResult<Option<String>> {
     validate_storage_key(key)?;
     let stored = conn
         .query_row(
-            "SELECT value FROM extension_storage WHERE extension_id = ?1 AND key = ?2",
-            rusqlite::params![extension_id, key],
+            "SELECT value FROM extension_storage
+             WHERE tenant_id = ?1 AND extension_id = ?2 AND key = ?3",
+            rusqlite::params![tenant_id, extension_id, key],
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?;
@@ -251,6 +277,7 @@ pub fn storage_get(conn: &Connection, extension_id: &str, key: &str) -> AppResul
 
 pub fn storage_set(
     conn: &Connection,
+    tenant_id: i64,
     extension_id: &str,
     key: &str,
     value: &str,
@@ -264,8 +291,8 @@ pub fn storage_set(
     }
     let used: i64 = conn.query_row(
         "SELECT COALESCE(SUM(value_bytes), 0) FROM extension_storage
-         WHERE extension_id = ?1 AND key <> ?2",
-        rusqlite::params![extension_id, key],
+         WHERE tenant_id = ?1 AND extension_id = ?2 AND key <> ?3",
+        rusqlite::params![tenant_id, extension_id, key],
         |row| row.get(0),
     )?;
     let limit = limit_kb as i64 * 1024;
@@ -277,13 +304,15 @@ pub fn storage_set(
     let encrypted = storage_crypto::encrypt(value)
         .map_err(|_| AppError::extension_invalid("Extension storage could not be encrypted."))?;
     conn.execute(
-        "INSERT INTO extension_storage (extension_id, key, value, value_bytes, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO extension_storage
+           (tenant_id, extension_id, key, value, value_bytes, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(tenant_id, extension_id, key) DO UPDATE SET
            value = excluded.value,
            value_bytes = excluded.value_bytes,
            updated_at = excluded.updated_at",
         rusqlite::params![
+            tenant_id,
             extension_id,
             key,
             encrypted.as_bytes(),
@@ -294,11 +323,16 @@ pub fn storage_set(
     Ok(())
 }
 
-pub fn storage_remove(conn: &Connection, extension_id: &str, key: &str) -> AppResult<()> {
+pub fn storage_remove(
+    conn: &Connection,
+    tenant_id: i64,
+    extension_id: &str,
+    key: &str,
+) -> AppResult<()> {
     validate_storage_key(key)?;
     conn.execute(
-        "DELETE FROM extension_storage WHERE extension_id = ?1 AND key = ?2",
-        rusqlite::params![extension_id, key],
+        "DELETE FROM extension_storage WHERE tenant_id = ?1 AND extension_id = ?2 AND key = ?3",
+        rusqlite::params![tenant_id, extension_id, key],
     )?;
     Ok(())
 }
@@ -319,6 +353,7 @@ fn validate_storage_key(key: &str) -> AppResult<()> {
 
 pub fn insert_log(
     conn: &Connection,
+    tenant_id: i64,
     extension_id: &str,
     level: &str,
     message: &str,
@@ -329,26 +364,27 @@ pub fn insert_log(
     };
     let message = sanitize_log_message(message);
     conn.execute(
-        "INSERT INTO extension_logs (extension_id, level, message, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![extension_id, level, message, now_secs()],
+        "INSERT INTO extension_logs (tenant_id, extension_id, level, message, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![tenant_id, extension_id, level, message, now_secs()],
     )?;
     conn.execute(
         "DELETE FROM extension_logs
-         WHERE extension_id = ?1
+         WHERE tenant_id = ?1 AND extension_id = ?2
            AND id NOT IN (
              SELECT id FROM extension_logs
-             WHERE extension_id = ?1
+             WHERE tenant_id = ?1 AND extension_id = ?2
              ORDER BY id DESC
-             LIMIT ?2
+             LIMIT ?3
            )",
-        rusqlite::params![extension_id, MAX_LOG_ROWS],
+        rusqlite::params![tenant_id, extension_id, MAX_LOG_ROWS],
     )?;
     Ok(())
 }
 
 pub fn list_logs(
     conn: &Connection,
+    tenant_id: i64,
     extension_id: &str,
     limit: u32,
 ) -> AppResult<Vec<ExtensionLogRow>> {
@@ -356,11 +392,11 @@ pub fn list_logs(
     let mut statement = conn.prepare(
         "SELECT id, level, message, created_at
          FROM extension_logs
-         WHERE extension_id = ?1
+         WHERE tenant_id = ?1 AND extension_id = ?2
          ORDER BY id DESC
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    let rows = statement.query_map(rusqlite::params![extension_id, limit], |row| {
+    let rows = statement.query_map(rusqlite::params![tenant_id, extension_id, limit], |row| {
         Ok(ExtensionLogRow {
             id: row.get(0)?,
             level: row.get(1)?,
@@ -418,6 +454,7 @@ pub fn sanitize_log_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::scoped::MAINTENANCE_TENANT_ID;
     use crate::db::Db;
     use crate::ext::manifest::valid_manifest;
 
@@ -425,7 +462,7 @@ mod tests {
         let db = Db::open_in_memory().expect("db");
         let manifest = valid_manifest();
         let code = "globalThis.marquee = {};";
-        db.with_conn(|conn| install_builtin(conn, &manifest, code, "hash"))
+        db.with_conn(|conn| install_builtin(conn, MAINTENANCE_TENANT_ID, &manifest, code, "hash"))
             .expect("install");
         db
     }
@@ -434,20 +471,28 @@ mod tests {
     fn builtin_install_is_idempotent_and_enabled() {
         let db = installed();
         let row = db
-            .with_conn(|conn| get(conn, "app.marquee.test"))
+            .with_conn(|conn| get(conn, MAINTENANCE_TENANT_ID, "app.marquee.test"))
             .expect("lookup")
             .expect("row");
         assert!(row.enabled);
         assert_eq!(row.trust, "builtin");
         assert_eq!(row.storage_kb, 128);
 
-        db.with_conn(|conn| set_enabled(conn, "app.marquee.test", false))
+        db.with_conn(|conn| set_enabled(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", false))
             .expect("disable");
         let manifest = valid_manifest();
-        db.with_conn(|conn| install_builtin(conn, &manifest, "globalThis.marquee = {};", "hash2"))
-            .expect("reinstall");
+        db.with_conn(|conn| {
+            install_builtin(
+                conn,
+                MAINTENANCE_TENANT_ID,
+                &manifest,
+                "globalThis.marquee = {};",
+                "hash2",
+            )
+        })
+        .expect("reinstall");
         let row = db
-            .with_conn(|conn| get(conn, "app.marquee.test"))
+            .with_conn(|conn| get(conn, MAINTENANCE_TENANT_ID, "app.marquee.test"))
             .expect("lookup")
             .expect("row");
         assert!(
@@ -460,8 +505,17 @@ mod tests {
     #[test]
     fn storage_round_trips_encrypted_at_rest() {
         let db = installed();
-        db.with_conn(|conn| storage_set(conn, "app.marquee.test", "cursor", "abc", 128))
-            .expect("set");
+        db.with_conn(|conn| {
+            storage_set(
+                conn,
+                MAINTENANCE_TENANT_ID,
+                "app.marquee.test",
+                "cursor",
+                "abc",
+                128,
+            )
+        })
+        .expect("set");
         let stored: Vec<u8> = db
             .with_conn(|conn| {
                 Ok(conn
@@ -477,14 +531,20 @@ mod tests {
         assert!(raw.starts_with(storage_crypto::PREFIX));
         assert!(!raw.contains("abc"));
         let value = db
-            .with_conn(|conn| storage_get(conn, "app.marquee.test", "cursor"))
+            .with_conn(|conn| {
+                storage_get(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", "cursor")
+            })
             .expect("get");
         assert_eq!(value.as_deref(), Some("abc"));
 
-        db.with_conn(|conn| storage_remove(conn, "app.marquee.test", "cursor"))
-            .expect("remove");
+        db.with_conn(|conn| {
+            storage_remove(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", "cursor")
+        })
+        .expect("remove");
         let value = db
-            .with_conn(|conn| storage_get(conn, "app.marquee.test", "cursor"))
+            .with_conn(|conn| {
+                storage_get(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", "cursor")
+            })
             .expect("get");
         assert!(value.is_none());
     }
@@ -496,6 +556,7 @@ mod tests {
             .with_conn(|conn| {
                 storage_set(
                     conn,
+                    MAINTENANCE_TENANT_ID,
                     "app.marquee.test",
                     "big",
                     &"x".repeat(129 * 1024),
@@ -512,6 +573,7 @@ mod tests {
         db.with_conn(|conn| {
             insert_log(
                 conn,
+                MAINTENANCE_TENANT_ID,
                 "app.marquee.test",
                 "info",
                 "fetched token=secret123 and Authorization: Bearer abc",
@@ -519,7 +581,7 @@ mod tests {
         })
         .expect("log");
         let logs = db
-            .with_conn(|conn| list_logs(conn, "app.marquee.test", 10))
+            .with_conn(|conn| list_logs(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", 10))
             .expect("logs");
         assert_eq!(logs.len(), 1);
         assert!(!logs[0].message.contains("secret123"));
@@ -530,10 +592,19 @@ mod tests {
     #[test]
     fn empty_storage_values_are_encrypted_markers() {
         let db = installed();
-        db.with_conn(|conn| storage_set(conn, "app.marquee.test", "empty", "", 128))
-            .expect("set");
+        db.with_conn(|conn| {
+            storage_set(
+                conn,
+                MAINTENANCE_TENANT_ID,
+                "app.marquee.test",
+                "empty",
+                "",
+                128,
+            )
+        })
+        .expect("set");
         let value = db
-            .with_conn(|conn| storage_get(conn, "app.marquee.test", "empty"))
+            .with_conn(|conn| storage_get(conn, MAINTENANCE_TENANT_ID, "app.marquee.test", "empty"))
             .expect("get");
         assert_eq!(value.as_deref(), Some(""));
     }

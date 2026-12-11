@@ -55,6 +55,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "users, tenants and per-user scoping of user-owned tables",
         sql: include_str!("../../migrations/0009_tenants.sql"),
     },
+    Migration {
+        version: 10,
+        note: "per-tenant extension package ids, storage, logs and built-in rows",
+        sql: include_str!("../../migrations/0010_extension_tenancy.sql"),
+    },
 ];
 
 #[cfg(test)]
@@ -215,6 +220,157 @@ mod tests {
         }
         conn.pragma_update(None, "user_version", version)
             .expect("schema version");
+    }
+
+    #[test]
+    fn extension_tenancy_migration_keeps_rows_storage_and_logs_and_seeds_builtins() {
+        let mut conn = Connection::open_in_memory().expect("memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;").expect("fk");
+        apply_through(&mut conn, 9);
+
+        conn.execute(
+            "INSERT INTO tenants (id, name, created_at, updated_at) VALUES (2, 'Second', 0, 0)",
+            [],
+        )
+        .expect("second tenant");
+        conn.execute(
+            "INSERT INTO extensions
+               (tenant_id, id, name, version, api_version, manifest_json, code, code_sha256,
+                trust, enabled, storage_kb, installed_at, updated_at)
+             VALUES (1, 'app.marquee.public-domain', 'Public Domain', '1.0.0', '1.1', '{}',
+                     X'0102', 'builtin-sha', 'builtin', 1, 128, 10, 20)",
+            [],
+        )
+        .expect("builtin row");
+        conn.execute(
+            "INSERT INTO extensions
+               (tenant_id, id, name, version, api_version, manifest_json, code, code_sha256,
+                trust, enabled, storage_kb, installed_at, updated_at)
+             VALUES (1, 'app.marquee.community', 'Community', '1.0.0', '1.1', '{}',
+                     X'0304', 'community-sha', 'community', 0, 64, 30, 40)",
+            [],
+        )
+        .expect("community row");
+        for extension_id in ["app.marquee.public-domain", "app.marquee.community"] {
+            conn.execute(
+                "INSERT INTO extension_storage
+                   (tenant_id, extension_id, key, value, value_bytes, updated_at)
+                 VALUES (1, ?1, 'cursor', X'00', 1, 50)",
+                [extension_id],
+            )
+            .expect("storage row");
+            conn.execute(
+                "INSERT INTO extension_logs
+                   (extension_id, level, message, created_at)
+                 VALUES (?1, 'info', 'kept log', 60)",
+                [extension_id],
+            )
+            .expect("log row");
+        }
+
+        migrate(&mut conn).expect("migrate to ten");
+
+        let extensions: Vec<(i64, String, String, i64)> = conn
+            .prepare("SELECT tenant_id, id, trust, enabled FROM extensions ORDER BY tenant_id, id")
+            .expect("statement")
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("extensions");
+        assert_eq!(
+            extensions,
+            vec![
+                (
+                    1,
+                    "app.marquee.community".to_string(),
+                    "community".to_string(),
+                    0
+                ),
+                (
+                    1,
+                    "app.marquee.public-domain".to_string(),
+                    "builtin".to_string(),
+                    1
+                ),
+                (
+                    2,
+                    "app.marquee.public-domain".to_string(),
+                    "builtin".to_string(),
+                    1
+                ),
+            ],
+            "existing rows keep tenant and enabled state; the second tenant gets the builtin"
+        );
+
+        let storage: Vec<(i64, String)> = conn
+            .prepare("SELECT tenant_id, extension_id FROM extension_storage ORDER BY extension_id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("storage");
+        assert_eq!(
+            storage,
+            vec![
+                (1, "app.marquee.community".to_string()),
+                (1, "app.marquee.public-domain".to_string()),
+            ]
+        );
+
+        let logs: Vec<(i64, String, String)> = conn
+            .prepare("SELECT tenant_id, extension_id, message FROM extension_logs ORDER BY id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("logs");
+        assert_eq!(logs.len(), 2);
+        assert!(logs
+            .iter()
+            .all(|(tenant_id, _, message)| *tenant_id == 1 && message == "kept log"));
+
+        let violations: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .expect("statement")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("foreign key check");
+        assert!(
+            violations.is_empty(),
+            "foreign key violations: {violations:?}"
+        );
+
+        // Storage must name the tenant that owns the extension row. Tenant 2
+        // has the builtin but not the community package yet.
+        let mismatch = conn.execute(
+            "INSERT INTO extension_storage
+               (tenant_id, extension_id, key, value, value_bytes, updated_at)
+             VALUES (2, 'app.marquee.community', 'other', X'00', 1, 70)",
+            [],
+        );
+        assert!(mismatch.is_err(), "a mismatched tenant pair is refused");
+
+        // A package id is no longer globally unique: two tenants can own it.
+        conn.execute(
+            "INSERT INTO extensions
+               (tenant_id, id, name, version, api_version, manifest_json, code, code_sha256,
+                trust, enabled, storage_kb, installed_at, updated_at)
+             VALUES (2, 'app.marquee.community', 'Community', '1.0.0', '1.1', '{}',
+                     X'0304', 'community-sha', 'community', 1, 64, 30, 40)",
+            [],
+        )
+        .expect("same package id in another tenant");
+
+        conn.execute(
+            "INSERT INTO extension_storage
+               (tenant_id, extension_id, key, value, value_bytes, updated_at)
+             VALUES (2, 'app.marquee.community', 'cursor', X'00', 1, 70)",
+            [],
+        )
+        .expect("matching tenant pair");
     }
 
     #[test]
