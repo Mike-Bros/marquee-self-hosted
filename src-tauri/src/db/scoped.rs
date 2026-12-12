@@ -17,7 +17,7 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, TransactionBehav
 
 use crate::db::catalog::{escape_like, load_summaries_with_user_state, resolve_title_id};
 use crate::db::extensions::{map_row, ExtensionRow};
-use crate::db::media::MediaServerRecord;
+use crate::db::media::{MediaPlaybackRecord, MediaServerRecord};
 use crate::db::now_secs;
 use crate::db::settings::AppSettings;
 use crate::domain::{
@@ -1390,6 +1390,163 @@ pub fn list_media_servers(conn: &Connection, scope: Scope) -> AppResult<Vec<Medi
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Insert one media server row for the caller's tenant. The copied
+/// `db::media::insert_server` writes the reserved maintenance tenant, so the
+/// web surface never reaches it. The token is never part of this row.
+pub fn insert_media_server(
+    conn: &Connection,
+    scope: Scope,
+    server: &MediaServerRecord,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO media_servers
+           (tenant_id, id, kind, name, base_url, user_id, user_name, server_version,
+            movie_libraries, show_libraries, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![
+            scope.tenant_id,
+            server.id,
+            server.kind,
+            server.name,
+            server.base_url,
+            server.user_id,
+            server.user_name,
+            server.server_version,
+            server.movie_libraries,
+            server.show_libraries,
+            server.created_at,
+            server.last_seen_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Find a connected server id inside one tenant by its stored address and
+/// account id. The duplicate rule is per tenant: the same Jellyfin account
+/// may be connected by two tenants, each with its own row and credential.
+pub fn find_media_server_id(
+    conn: &Connection,
+    scope: Scope,
+    base_url: &str,
+    user_id: &str,
+) -> AppResult<Option<String>> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM media_servers
+             WHERE tenant_id = ?1 AND base_url = ?2 AND user_id = ?3",
+            rusqlite::params![scope.tenant_id, base_url, user_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
+/// Update health fields for one server row owned by the caller's tenant.
+#[allow(clippy::too_many_arguments)]
+pub fn update_media_server_health(
+    conn: &Connection,
+    scope: Scope,
+    server_id: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+    movie_libraries: Option<i64>,
+    show_libraries: Option<i64>,
+    last_seen_at: i64,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE media_servers
+         SET name = COALESCE(?3, name),
+             server_version = COALESCE(?4, server_version),
+             movie_libraries = COALESCE(?5, movie_libraries),
+             show_libraries = COALESCE(?6, show_libraries),
+             last_seen_at = ?7
+         WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![
+            scope.tenant_id,
+            server_id,
+            name,
+            version,
+            movie_libraries,
+            show_libraries,
+            last_seen_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Delete one server row owned by the caller's tenant. Cached items and
+/// playback rows cascade through their foreign keys. Returns false when the
+/// tenant owns no such row, which is also the cross-tenant answer.
+pub fn delete_media_server(conn: &Connection, scope: Scope, server_id: &str) -> AppResult<bool> {
+    let removed = conn.execute(
+        "DELETE FROM media_servers WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![scope.tenant_id, server_id],
+    )?;
+    Ok(removed > 0)
+}
+
+/// Read one saved playback position for a server owned by the caller's tenant.
+pub fn media_playback(
+    conn: &Connection,
+    scope: Scope,
+    server_id: &str,
+    item_id: &str,
+) -> AppResult<Option<MediaPlaybackRecord>> {
+    let row = conn
+        .query_row(
+            "SELECT server_id, item_id, position_sec, duration_sec, played,
+                    play_session_id, updated_at
+             FROM media_playback
+             WHERE tenant_id = ?1 AND server_id = ?2 AND item_id = ?3",
+            rusqlite::params![scope.tenant_id, server_id, item_id],
+            |row| {
+                Ok(MediaPlaybackRecord {
+                    server_id: row.get(0)?,
+                    item_id: row.get(1)?,
+                    position_sec: row.get(2)?,
+                    duration_sec: row.get(3)?,
+                    played: row.get::<_, i64>(4)? != 0,
+                    play_session_id: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Save one playback position under the caller's tenant. The caller checks
+/// server ownership through [`media_server`] first; this write binds the
+/// tenant explicitly so no row can land in the maintenance scope.
+pub fn save_media_playback(
+    conn: &Connection,
+    scope: Scope,
+    record: &MediaPlaybackRecord,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO media_playback
+           (tenant_id, server_id, item_id, position_sec, duration_sec, played, play_session_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(tenant_id, server_id, item_id) DO UPDATE SET
+           position_sec = excluded.position_sec,
+           duration_sec = excluded.duration_sec,
+           played = excluded.played,
+           play_session_id = excluded.play_session_id,
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            scope.tenant_id,
+            record.server_id,
+            record.item_id,
+            record.position_sec,
+            record.duration_sec,
+            i64::from(record.played),
+            record.play_session_id,
+            record.updated_at
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

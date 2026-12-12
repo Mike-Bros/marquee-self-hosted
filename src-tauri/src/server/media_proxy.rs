@@ -102,12 +102,13 @@ pub(super) async fn media_handler(
     // The credential is read only after scoped ownership succeeds, and a
     // missing or unreadable credential fails closed as not found, the same
     // answer an unknown or cross-tenant server gets.
-    let token = match keyring::read_media_server_token(&server.kind, &server.id) {
-        Ok(Some(token)) if !token.trim().is_empty() => token,
-        _ => {
-            return plain(StatusCode::NOT_FOUND, "That media server was not found.");
-        }
-    };
+    let token =
+        match keyring::read_media_server_token_scoped(scope.tenant_id, &server.kind, &server.id) {
+            Ok(Some(token)) if !token.trim().is_empty() => token,
+            _ => {
+                return plain(StatusCode::NOT_FOUND, "That media server was not found.");
+            }
+        };
 
     let (proxy_base, proxy_state) = match state
         .app
@@ -202,8 +203,17 @@ mod tests {
             .expect("seed media server");
 
         if write_token {
-            keyring::write_media_server_token("jellyfin", &server_id, UPSTREAM_TOKEN)
-                .expect("write media token");
+            let alice = app_state
+                .db
+                .with_conn(|conn| scoped::resolve_or_claim(conn, "alice"))
+                .expect("alice scope");
+            keyring::write_media_server_token_scoped(
+                alice.tenant_id,
+                "jellyfin",
+                &server_id,
+                UPSTREAM_TOKEN,
+            )
+            .expect("write media token");
         }
 
         let state = ServerState {

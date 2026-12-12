@@ -72,6 +72,11 @@ const IMAGE_SUBTITLE_CODECS: &[&str] = &[
 pub(crate) const QUICK_CONNECT_TTL: Duration = Duration::from_secs(180);
 
 struct PendingQuickConnect {
+    /// The tenant that started this request on the web surface. The desktop
+    /// build has one user and passes an empty owner; poll and cancel refuse a
+    /// different owner as not found, so a handle cannot be spent by another
+    /// tenant in the self-hosted server.
+    owner: String,
     base_url: String,
     url: Url,
     secret: String,
@@ -83,6 +88,7 @@ struct PendingQuickConnect {
 impl Clone for PendingQuickConnect {
     fn clone(&self) -> Self {
         Self {
+            owner: self.owner.clone(),
             base_url: self.base_url.clone(),
             url: self.url.clone(),
             secret: self.secret.clone(),
@@ -211,6 +217,7 @@ impl JellyfinService {
     /// record, and expired records are dropped before a new one is inserted.
     pub fn start_quick_connect(
         &self,
+        owner: &str,
         normalized: &NormalizedServerUrl,
         public: &PublicInfo,
         initiate: QuickConnectInitiate,
@@ -231,7 +238,10 @@ impl JellyfinService {
             .lock()
             .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
         let now = Instant::now();
-        pending.retain(|_, entry| now < entry.expires_at && entry.base_url != normalized.display);
+        pending.retain(|_, entry| {
+            now < entry.expires_at
+                && !(entry.owner == owner && entry.base_url == normalized.display)
+        });
         let handle = loop {
             let candidate = random_hex(16)?;
             if !pending.contains_key(&candidate) {
@@ -241,6 +251,7 @@ impl JellyfinService {
         pending.insert(
             handle.clone(),
             PendingQuickConnect {
+                owner: owner.to_string(),
                 base_url: normalized.display.clone(),
                 url: normalized.url.clone(),
                 secret: initiate.secret().to_string(),
@@ -261,6 +272,7 @@ impl JellyfinService {
     /// removed on approval, expiry or cancel before any token is written.
     pub async fn poll_quick_connect(
         &self,
+        owner: &str,
         handle: &str,
         version: &str,
         store: Arc<dyn JellyfinSessionStore>,
@@ -273,7 +285,7 @@ impl JellyfinService {
                 .pending_quick_connect
                 .lock()
                 .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
-            let Some(entry) = pending.get(handle) else {
+            let Some(entry) = pending.get(handle).filter(|entry| entry.owner == owner) else {
                 return Err(quick_connect_handle_error());
             };
             if Instant::now() >= entry.expires_at {
@@ -294,9 +306,9 @@ impl JellyfinService {
                     let mut current = self.pending_quick_connect.lock().map_err(|_| {
                         AppError::internal("The Quick Connect store is unavailable.")
                     })?;
-                    let still_current = current
-                        .get(handle)
-                        .is_some_and(|entry| entry.expires_at == pending.expires_at);
+                    let still_current = current.get(handle).is_some_and(|entry| {
+                        entry.owner == owner && entry.expires_at == pending.expires_at
+                    });
                     if !still_current {
                         return Err(quick_connect_handle_error());
                     }
@@ -328,7 +340,12 @@ impl JellyfinService {
         }
     }
 
-    pub async fn cancel_quick_connect(&self, handle: &str, version: &str) -> AppResult<()> {
+    pub async fn cancel_quick_connect(
+        &self,
+        owner: &str,
+        handle: &str,
+        version: &str,
+    ) -> AppResult<()> {
         if !valid_quick_connect_handle(handle) {
             return Err(quick_connect_handle_error());
         }
@@ -337,9 +354,12 @@ impl JellyfinService {
                 .pending_quick_connect
                 .lock()
                 .map_err(|_| AppError::internal("The Quick Connect store is unavailable."))?;
-            pending
-                .remove(handle)
-                .ok_or_else(quick_connect_handle_error)?
+            match pending.get(handle) {
+                Some(entry) if entry.owner == owner => pending
+                    .remove(handle)
+                    .ok_or_else(quick_connect_handle_error)?,
+                _ => return Err(quick_connect_handle_error()),
+            }
         };
         let client = JellyfinClient::new(pending.url, version)?;
         let _ = client.quick_connect_cancel(&pending.secret).await;

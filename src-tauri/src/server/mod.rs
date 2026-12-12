@@ -2,6 +2,7 @@ pub mod config;
 pub mod console;
 pub mod dispatch;
 pub mod front_proxy;
+pub mod media;
 pub mod media_proxy;
 pub mod native_player;
 
@@ -112,6 +113,16 @@ pub(super) fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
         ErrorCode::ExtensionDenied => StatusCode::FORBIDDEN,
         ErrorCode::DbBusy => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::MediaServerInvalid
+        | ErrorCode::MediaServerDenied
+        | ErrorCode::MediaPlaybackRejected => StatusCode::BAD_REQUEST,
+        ErrorCode::MediaServerAuth
+        | ErrorCode::MediaServerUnreachable
+        | ErrorCode::MediaPlaybackFailed
+        | ErrorCode::MediaPlaybackProxy
+        | ErrorCode::JellyfinTranscodeRequired
+        | ErrorCode::PlexTranscodeRequired
+        | ErrorCode::PlexTranscodeFailed => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -614,7 +625,7 @@ mod tests {
             .router
             .clone()
             .oneshot(invoke_request(
-                r#"{"command":"media_playback_plan","args":{"serverId":"server-1","itemId":"item-1"}}"#,
+                r#"{"command":"extension_open","args":{"extensionId":"pack-1"}}"#,
             ))
             .await
             .expect("response");
@@ -2103,6 +2114,12 @@ mod tests {
             "fork_registry_import",
             "cloudstream_preview",
             "cloudstream_import",
+            "player_native_open",
+            "player_native_command",
+            "player_source_open",
+            "stremio_addon_list",
+            "stremio_addon_plan",
+            "update_feed_probe",
         ] {
             let payload = format!(r#"{{"command":"{command}","args":{{}}}}"#);
             let (status, value) = invoke_json(&server, "alice", &payload).await;

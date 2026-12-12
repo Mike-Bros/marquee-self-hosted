@@ -702,8 +702,17 @@ export interface MediaServerHealth {
   message: string;
 }
 
-/** The token-free outcome of opening a server's web interface. */
+/** The token-free outcome of opening a server's web interface. The web
+ *  backend returns the validated url for the browser to open; the desktop
+ *  backend opens it itself and leaves url absent. */
 export interface MediaServerOpenResult {
+  displayHost: string;
+  url?: string;
+}
+
+/** A validated external link returned by the web backend. */
+export interface MediaOpenLink {
+  url: string;
   displayHost: string;
 }
 
@@ -2006,6 +2015,27 @@ export async function playerNativeClose(sessionId: string): Promise<void> {
   await call<void>("player_native_close", { sessionId });
 }
 
+/**
+ * Open a validated external URL the web backend returned. The server never
+ * opens anything itself, and the URL carries no token. A blocked pop-up is
+ * the same typed opener error the preview path already used.
+ */
+function openExternalUrl(url: string): void {
+  const opened = window.open(url, "_blank", "noopener,noreferrer");
+  if (!opened) {
+    throw new ApiCallError({
+      code: "OPENER_ERROR",
+      message: "The browser blocked the new tab. Allow pop-ups and try again.",
+      diagnosticsId: "web-open",
+    });
+  }
+  try {
+    opened.opener = null;
+  } catch {
+    // Cross origin windows may refuse the assignment. The tab is open.
+  }
+}
+
 export async function mediaPlaybackOpen(
   serverId: string,
   itemId: string,
@@ -2027,10 +2057,14 @@ export async function mediaPlaybackOpen(
     }
     return { url, displayHost: new URL(url).hostname };
   }
-  return call<PlayerSourceOpenResult>("media_playback_open", {
+  const result = await call<PlayerSourceOpenResult>("media_playback_open", {
     serverId,
     itemId,
   });
+  // The desktop backend opens the item page itself. The web backend returns
+  // the validated URL and the browser opens it here.
+  if (isWebBackend()) openExternalUrl(result.url);
+  return result;
 }
 
 export async function playerSourceOpen(
@@ -2173,7 +2207,10 @@ export async function plexOpenLink(): Promise<void> {
     window.open("https://plex.tv/link", "_blank", "noopener,noreferrer");
     return;
   }
-  await call<void>("plex_open_link", {});
+  const result = await call<MediaOpenLink>("plex_open_link", {});
+  // The desktop backend opens the link itself. The web backend returns the
+  // validated Plex link and the browser opens it here.
+  if (isWebBackend()) openExternalUrl(result.url);
 }
 
 export async function mediaServerTest(serverId: string): Promise<MediaServerHealth> {
@@ -2223,7 +2260,11 @@ export async function mediaServerOpen(
     }
     return { displayHost: new URL(url).hostname };
   }
-  return call<MediaServerOpenResult>("media_server_open", { serverId });
+  const result = await call<MediaServerOpenResult>("media_server_open", { serverId });
+  // The desktop backend opens the server page itself. The web backend
+  // returns the validated token-free URL and the browser opens it here.
+  if (isWebBackend() && result.url) openExternalUrl(result.url);
+  return result;
 }
 
 export async function mediaServerBrowse(

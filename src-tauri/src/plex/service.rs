@@ -73,6 +73,14 @@ struct SectionEntry {
 pub struct PlexService {
     pages: Mutex<HashMap<String, PageEntry>>,
     sections: Mutex<HashMap<String, SectionEntry>>,
+    /// PIN ids started through the web surface, bound to the tenant that
+    /// started them. `plex_pin_complete` may only spend a PIN registered for
+    /// the caller's tenant, and spending removes it. The desktop build has
+    /// one user and never registers a PIN here.
+    pending_pins: Mutex<HashMap<String, (String, Instant)>>,
+    /// Optional Plex auth base override. Production leaves this empty and the
+    /// auth client talks to plex.tv; tests point it at a loopback mock.
+    auth_base: Mutex<Option<Url>>,
 }
 
 impl Default for PlexService {
@@ -86,7 +94,55 @@ impl PlexService {
         Self {
             pages: Mutex::new(HashMap::new()),
             sections: Mutex::new(HashMap::new()),
+            pending_pins: Mutex::new(HashMap::new()),
+            auth_base: Mutex::new(None),
         }
+    }
+
+    /// The Plex sign-in client for this service. It talks to plex.tv unless a
+    /// test installed a loopback auth base.
+    pub fn auth_client(&self, version: &str) -> AppResult<crate::plex::auth::PlexAuthClient> {
+        let base = self.auth_base.lock().ok().and_then(|base| base.clone());
+        match base {
+            Some(base) => crate::plex::auth::PlexAuthClient::with_base(base, version),
+            None => crate::plex::auth::PlexAuthClient::new(version),
+        }
+    }
+
+    /// Point the sign-in client at a mock auth server. Test use only: the
+    /// production server never calls this, and the value lives in memory.
+    pub fn set_auth_base_for_test(&self, base: Url) {
+        if let Ok(mut slot) = self.auth_base.lock() {
+            *slot = Some(base);
+        }
+    }
+
+    /// Remember one started PIN for its owning tenant.
+    pub fn register_pin(&self, owner: &str, pin_id: &str) {
+        if let Ok(mut pins) = self.pending_pins.lock() {
+            let now = Instant::now();
+            pins.retain(|_, (_, started)| now.duration_since(*started) < Duration::from_secs(300));
+            pins.insert(pin_id.to_string(), (owner.to_string(), now));
+        }
+    }
+
+    /// Spend one PIN for its owning tenant. True only when the PIN is known,
+    /// unexpired and registered to this owner. A matching spend removes the
+    /// entry, so a PIN can be completed at most once; another tenant's probe
+    /// removes nothing and does not disturb the owner's pending PIN.
+    pub fn consume_pin(&self, owner: &str, pin_id: &str) -> bool {
+        let Ok(mut pins) = self.pending_pins.lock() else {
+            return false;
+        };
+        let Some((pin_owner, started)) = pins.get(pin_id) else {
+            return false;
+        };
+        if *pin_owner != owner {
+            return false;
+        }
+        let fresh = started.elapsed() < Duration::from_secs(300);
+        pins.remove(pin_id);
+        fresh
     }
 
     pub fn invalidate(&self, server_id: &str) {
@@ -1137,6 +1193,28 @@ mod tests {
             created_at: 100,
             last_seen_at: None,
         }
+    }
+
+    #[test]
+    fn pending_pins_are_spent_once_by_their_owner_only() {
+        let service = PlexService::new();
+        service.register_pin("tenant-1", "12345");
+        assert!(
+            !service.consume_pin("tenant-2", "12345"),
+            "another tenant cannot spend it"
+        );
+        assert!(
+            service.consume_pin("tenant-1", "12345"),
+            "the owner spends it"
+        );
+        assert!(
+            !service.consume_pin("tenant-1", "12345"),
+            "a spent pin cannot be reused"
+        );
+        assert!(
+            !service.consume_pin("tenant-1", "99999"),
+            "an unknown pin never spends"
+        );
     }
 
     fn mock_server() -> MockJellyfin {

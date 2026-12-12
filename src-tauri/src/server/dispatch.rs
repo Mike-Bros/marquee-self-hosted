@@ -19,12 +19,12 @@ use crate::db::now_secs;
 use crate::db::scoped::{self, Scope};
 use crate::db::settings::{AppSettings, SettingsPatch};
 use crate::domain::{
-    summary_from_row, Bootstrap, BrowseInput, BrowsePage, CalendarInput, CalendarPayload,
-    ContinueListInput, ExtVerifyInput, ExtVerifyResult, HistoryClearResult, HistoryListInput,
-    HomePayload, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, MediaServerSummary,
-    ProgressSetInput, ProgressSummary, ProviderDto, SearchInput, SearchPage, SeasonDetailDto,
-    SeasonDetailInput, Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary,
-    TmdbKeyResult, TmdbTestResult,
+    Bootstrap, BrowseInput, BrowsePage, CalendarInput, CalendarPayload, ContinueListInput,
+    ExtVerifyInput, ExtVerifyResult, HistoryClearResult, HistoryListInput, HomePayload,
+    LibraryEntryDto, LibraryListInput, LibraryUpsertInput, MediaServerSummary, ProgressSetInput,
+    ProgressSummary, ProviderDto, SearchInput, SearchPage, SeasonDetailDto, SeasonDetailInput,
+    Section, SourceState, TitleDetail, TitleDetailInput, TitleSummary, TmdbKeyResult,
+    TmdbTestResult,
 };
 use crate::error::{AppError, AppResult};
 use crate::ext::install::ExtensionInspect;
@@ -36,6 +36,8 @@ use crate::security::keyring::{
 };
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
+
+use super::media;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeRequest {
@@ -104,6 +106,28 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
             to_value(extension_progress_set(state, scope, &args).await?)
         }
         "aether_pack_import" => to_value(aether_pack_import(state, scope, &args).await?),
+        "media_server_list" => to_value(media::media_server_list(state, scope, &args).await?),
+        "media_server_add" => to_value(media::media_server_add(state, scope, &args).await?),
+        "jellyfin_quick_connect_start" => {
+            to_value(media::jellyfin_quick_connect_start(state, scope, &args).await?)
+        }
+        "jellyfin_quick_connect_poll" => {
+            to_value(media::jellyfin_quick_connect_poll(state, scope, &args).await?)
+        }
+        "jellyfin_quick_connect_cancel" => {
+            to_value(media::jellyfin_quick_connect_cancel(state, scope, &args).await?)
+        }
+        "plex_pin_start" => to_value(media::plex_pin_start(state, scope, &args).await?),
+        "plex_pin_complete" => to_value(media::plex_pin_complete(state, scope, &args).await?),
+        "plex_open_link" => to_value(media::plex_open_link(&args).await?),
+        "media_server_test" => to_value(media::media_server_test(state, scope, &args).await?),
+        "media_server_remove" => to_value(media::media_server_remove(state, scope, &args).await?),
+        "media_server_browse" => to_value(media::media_server_browse(state, scope, &args).await?),
+        "media_playback_plan" => to_value(media::media_playback_plan(state, scope, &args).await?),
+        "media_transcode_stop" => to_value(media::media_transcode_stop(state, scope, &args).await?),
+        "media_progress_set" => to_value(media::media_progress_set(state, scope, &args).await?),
+        "media_playback_open" => to_value(media::media_playback_open(state, scope, &args).await?),
+        "media_server_open" => to_value(media::media_server_open(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
@@ -143,13 +167,7 @@ fn app_info(state: &AppState, subject: &str) -> AppInfo {
 }
 
 async fn list_summaries(state: &AppState, scope: Scope) -> AppResult<Vec<MediaServerSummary>> {
-    let rows = state
-        .db
-        .run(move |conn| scoped::list_media_servers(conn, scope))
-        .await?;
-    tokio::task::spawn_blocking(move || rows.into_iter().map(summary_from_row).collect())
-        .await
-        .map_err(|_| AppError::internal("The media server list worker stopped unexpectedly."))
+    media::list_summaries(state, scope).await
 }
 
 async fn bootstrap(state: &AppState, scope: Scope, subject: &str) -> AppResult<Bootstrap> {

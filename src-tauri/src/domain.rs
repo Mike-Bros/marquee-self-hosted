@@ -617,7 +617,7 @@ pub fn media_server_display_name(
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaServerAddInput {
     pub base_url: String,
     #[serde(default)]
@@ -652,7 +652,7 @@ impl fmt::Debug for MediaServerAddInput {
 /// The page sends a user typed address and its private-network grant. The
 /// Quick Connect secret, code and token are all Rust-side until approval.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JellyfinQuickConnectStartInput {
     pub base_url: String,
     #[serde(default)]
@@ -692,7 +692,7 @@ pub enum JellyfinQuickConnectPoll {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct MediaServerBrowseInput {
     pub server_id: String,
     pub parent_id: Option<String>,
@@ -756,7 +756,7 @@ pub struct MediaItemPage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaProgressInput {
     pub server_id: String,
     pub item_id: String,

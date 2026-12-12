@@ -63,7 +63,7 @@ impl PlexAuthClient {
         Self::with_base(base, version)
     }
 
-    fn with_base(base: Url, version: &str) -> AppResult<Self> {
+    pub(crate) fn with_base(base: Url, version: &str) -> AppResult<Self> {
         let http = Client::builder()
             .user_agent(format!("Marquee/{version}"))
             .timeout(Duration::from_secs(15))

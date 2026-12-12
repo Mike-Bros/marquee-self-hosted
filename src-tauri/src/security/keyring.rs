@@ -226,6 +226,47 @@ pub fn media_server_token_present(kind: &str, server_id: &str) -> bool {
     matches!(read_entry(&media_server_user(kind, server_id)), Ok(Some(value)) if !value.trim().is_empty())
 }
 
+/// Tenant-scoped media server entry name. The web surface resolves the tenant
+/// from the verified subject before any command runs, so a credential stored
+/// for one tenant can never be read, replaced or cleared through another
+/// tenant's request, even if a caller guesses a server id.
+pub fn media_server_user_scoped(tenant_id: i64, kind: &str, server_id: &str) -> String {
+    format!("media:{tenant_id}:{kind}:{server_id}")
+}
+
+pub fn read_media_server_token_scoped(
+    tenant_id: i64,
+    kind: &str,
+    server_id: &str,
+) -> AppResult<Option<String>> {
+    match read_entry(&media_server_user_scoped(tenant_id, kind, server_id))? {
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+pub fn write_media_server_token_scoped(
+    tenant_id: i64,
+    kind: &str,
+    server_id: &str,
+    value: &str,
+) -> AppResult<()> {
+    write_entry(&media_server_user_scoped(tenant_id, kind, server_id), value)
+}
+
+pub fn delete_media_server_token_scoped(
+    tenant_id: i64,
+    kind: &str,
+    server_id: &str,
+) -> AppResult<()> {
+    delete_entry(&media_server_user_scoped(tenant_id, kind, server_id))
+}
+
+pub fn media_server_token_present_scoped(tenant_id: i64, kind: &str, server_id: &str) -> bool {
+    matches!(read_entry(&media_server_user_scoped(tenant_id, kind, server_id)), Ok(Some(value)) if !value.trim().is_empty())
+}
+
 pub fn read_tmdb_key() -> AppResult<Option<String>> {
     read_entry(TMDB_KEY_USER)
 }
@@ -303,6 +344,65 @@ mod tests {
         assert_ne!(
             media_server_user("jellyfin", "shared"),
             media_server_user("plex", "shared")
+        );
+    }
+
+    #[test]
+    fn scoped_media_tokens_are_namespaced_per_tenant_and_encrypted() {
+        let dir =
+            std::env::temp_dir().join(format!("marquee-keyring-scoped-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        init_secret_store_path(dir.join("marquee-secret-store.json"));
+        let server_id = format!("jf_scoped_{}", std::process::id());
+        let token = "scoped-media-token-value";
+
+        write_media_server_token_scoped(41, "jellyfin", &server_id, token).expect("write");
+        assert_eq!(
+            read_media_server_token_scoped(41, "jellyfin", &server_id).expect("read"),
+            Some(token.to_string())
+        );
+        // Another tenant, another subject scope, and another kind never read it.
+        assert_eq!(
+            read_media_server_token_scoped(42, "jellyfin", &server_id).expect("read"),
+            None
+        );
+        assert_eq!(
+            read_media_server_token_scoped(41, "plex", &server_id).expect("read"),
+            None
+        );
+        assert_eq!(
+            read_media_server_token("jellyfin", &server_id).expect("read"),
+            None
+        );
+        assert!(media_server_token_present_scoped(
+            41, "jellyfin", &server_id
+        ));
+        assert!(!media_server_token_present_scoped(
+            42, "jellyfin", &server_id
+        ));
+        assert_ne!(
+            media_server_user_scoped(41, "jellyfin", &server_id),
+            media_server_user("jellyfin", &server_id)
+        );
+
+        // Clearing one tenant's entry leaves the other tenant's entry intact.
+        write_media_server_token_scoped(42, "jellyfin", &server_id, "other-tenant-token")
+            .expect("write other");
+        delete_media_server_token_scoped(41, "jellyfin", &server_id).expect("delete");
+        assert_eq!(
+            read_media_server_token_scoped(41, "jellyfin", &server_id).expect("read"),
+            None
+        );
+        assert_eq!(
+            read_media_server_token_scoped(42, "jellyfin", &server_id).expect("read"),
+            Some("other-tenant-token".to_string())
+        );
+        delete_media_server_token_scoped(42, "jellyfin", &server_id).expect("delete other");
+
+        let raw = std::fs::read_to_string(store_path()).expect("store file");
+        assert!(
+            !raw.contains(token) && !raw.contains("other-tenant-token"),
+            "the encrypted store must not hold a plaintext media token"
         );
     }
 

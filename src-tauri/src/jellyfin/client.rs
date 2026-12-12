@@ -1584,6 +1584,7 @@ mod tests {
         assert!(!format!("{initiate:?}").contains("secret-qc-123"));
         let started = service
             .start_quick_connect(
+                "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
                 initiate,
@@ -1600,7 +1601,7 @@ mod tests {
 
         for _ in 0..2 {
             let outcome = service
-                .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+                .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
                 .await
                 .expect("waiting poll");
             assert!(matches!(outcome, JellyfinQuickConnectPoll::Waiting));
@@ -1609,7 +1610,7 @@ mod tests {
         assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
         assert!(store.tokens.lock().expect("tokens").is_empty());
         let outcome = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect("approved poll");
         let JellyfinQuickConnectPoll::Approved { server: summary } = outcome else {
@@ -1669,6 +1670,7 @@ mod tests {
             .expect("initiate");
         let started = service
             .start_quick_connect(
+                "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
                 initiate,
@@ -1678,7 +1680,7 @@ mod tests {
 
         service.expire_quick_connect(&started.handle);
         let outcome = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect("expired poll");
         assert!(matches!(outcome, JellyfinQuickConnectPoll::Expired));
@@ -1686,7 +1688,7 @@ mod tests {
         assert!(store.tokens.lock().expect("tokens").is_empty());
 
         let error = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect_err("replayed handle");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1719,6 +1721,7 @@ mod tests {
             .expect("initiate");
         let started = service
             .start_quick_connect(
+                "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
                 initiate,
@@ -1726,11 +1729,11 @@ mod tests {
             .expect("start");
 
         service
-            .cancel_quick_connect(&started.handle, "0.1.0")
+            .cancel_quick_connect("test-owner", &started.handle, "0.1.0")
             .await
             .expect("cancel");
         let error = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect_err("late approval");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1756,7 +1759,7 @@ mod tests {
         let service = JellyfinService::new();
         let store = Arc::new(RecordingStore::default());
         let unknown = service
-            .poll_quick_connect("not-a-hex-handle", "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", "not-a-hex-handle", "0.1.0", store.clone())
             .await
             .expect_err("unknown handle");
         assert_eq!(unknown.code, ErrorCode::NotFound);
@@ -1767,13 +1770,14 @@ mod tests {
             .expect("initiate");
         let started = service
             .start_quick_connect(
+                "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
                 initiate,
             )
             .expect("start");
         let approved = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect("approved");
         assert!(matches!(
@@ -1781,11 +1785,63 @@ mod tests {
             JellyfinQuickConnectPoll::Approved { .. }
         ));
         let reused = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect_err("reused handle");
         assert_eq!(reused.code, ErrorCode::NotFound);
         assert_eq!(store.tokens.lock().expect("tokens").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quick_connect_handles_are_bound_to_the_starting_owner() {
+        let server = MockJellyfin::start(|request| {
+            if request.path == "/QuickConnect/Initiate"
+                || request.path.starts_with("/QuickConnect/Connect")
+            {
+                Reply::json(200, quick_connect_result("secret-owner", "ABC333", false))
+            } else if request.path.starts_with("/QuickConnect/Cancel") {
+                Reply::status(204)
+            } else {
+                Reply::status(404)
+            }
+        });
+        let service = JellyfinService::new();
+        let store = Arc::new(RecordingStore::default());
+        let initiate = client(&server)
+            .quick_connect_initiate()
+            .await
+            .expect("initiate");
+        let started = service
+            .start_quick_connect(
+                "owner-a",
+                &quick_connect_url(&server),
+                &quick_connect_public(),
+                initiate,
+            )
+            .expect("start");
+
+        let foreign_poll = service
+            .poll_quick_connect("owner-b", &started.handle, "0.1.0", store.clone())
+            .await
+            .expect_err("another owner must not poll");
+        assert_eq!(foreign_poll.code, ErrorCode::NotFound);
+        let foreign_cancel = service
+            .cancel_quick_connect("owner-b", &started.handle, "0.1.0")
+            .await
+            .expect_err("another owner must not cancel");
+        assert_eq!(foreign_cancel.code, ErrorCode::NotFound);
+        assert_eq!(service.pending_quick_connect_count(), 1);
+
+        let own_poll = service
+            .poll_quick_connect("owner-a", &started.handle, "0.1.0", store.clone())
+            .await
+            .expect("own poll still works");
+        assert!(matches!(own_poll, JellyfinQuickConnectPoll::Waiting));
+        service
+            .cancel_quick_connect("owner-a", &started.handle, "0.1.0")
+            .await
+            .expect("own cancel still works");
+        assert_eq!(service.pending_quick_connect_count(), 0);
     }
 
     #[tokio::test]
@@ -1827,13 +1883,14 @@ mod tests {
             .expect("initiate");
         let started = service
             .start_quick_connect(
+                "test-owner",
                 &quick_connect_url(&server),
                 &quick_connect_public(),
                 initiate,
             )
             .expect("start");
         let error = service
-            .poll_quick_connect(&started.handle, "0.1.0", store.clone())
+            .poll_quick_connect("test-owner", &started.handle, "0.1.0", store.clone())
             .await
             .expect_err("404 from the server");
         assert_eq!(error.code, ErrorCode::NotFound);
