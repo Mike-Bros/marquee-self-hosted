@@ -803,12 +803,7 @@ impl StremioService {
         };
         let resume_position_sec = resume_position_sec
             .filter(|value| *value >= 0)
-            .filter(|value| {
-                if *value == 0 {
-                    return false;
-                }
-                true
-            });
+            .filter(|value| *value != 0);
 
         Ok(PlaybackPlan {
             title_id: boundary,
@@ -1529,12 +1524,7 @@ impl StremioService {
         };
         let resume_position_sec = resume_position_sec
             .filter(|value| *value >= 0)
-            .filter(|value| {
-                if *value == 0 {
-                    return false;
-                }
-                true
-            });
+            .filter(|value| *value != 0);
 
         Ok(PlaybackPlan {
             title_id: boundary,
