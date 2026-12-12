@@ -19,6 +19,7 @@
     recallResumeSource,
     rememberResumeSource,
   } from "../player/selection-memory";
+  import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import { openOfferTarget } from "../state/offer-actions";
   import type { PlaybackProgress, ProviderId, Title } from "../types";
@@ -33,6 +34,7 @@
     providerId,
     season,
     episode,
+    mediaHref,
   }: {
     title: Title;
     progress: PlaybackProgress;
@@ -40,6 +42,8 @@
     providerId?: ProviderId;
     season?: number;
     episode?: number;
+    /** A media-server resume opens the watch route directly. */
+    mediaHref?: string;
   } = $props();
 
   let open = $state(false);
@@ -56,9 +60,11 @@
     providerId ? providerById(providerId) : undefined,
   );
   const target = $derived(
-    providerId
-      ? resolveProviderTarget(providerId, title, app.region)
-      : null,
+    mediaHref
+      ? null
+      : providerId
+        ? resolveProviderTarget(providerId, title, app.region)
+        : null,
   );
   const remaining = $derived(Math.max(0, progress.totalMin - progress.positionMin));
   const percent = $derived(positionPercent(progress.positionMin, progress.totalMin));
@@ -69,13 +75,19 @@
       (sourceLabel ? ` · Continue on ${sourceLabel}` : ""),
   );
   const ariaLabel = $derived(
-    `Resume ${title.title}. ${formatRemaining(remaining)}. Choose a source or a provider.`,
+    mediaHref
+      ? `Resume ${title.title}. ${formatRemaining(remaining)}.`
+      : `Resume ${title.title}. ${formatRemaining(remaining)}. Choose a source or a provider.`,
   );
   const panelId = $derived(
     `resume-panel-${title.id.replace(/[^a-zA-Z0-9_-]+/g, "-")}`,
   );
 
   async function togglePanel(): Promise<void> {
+    if (mediaHref) {
+      router.navigate(mediaHref);
+      return;
+    }
     if (open) {
       closePanel();
       return;

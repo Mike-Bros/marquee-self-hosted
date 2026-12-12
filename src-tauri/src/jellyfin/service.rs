@@ -1290,19 +1290,22 @@ pub fn page_items(page: &MediaItemPage) -> Vec<MediaItemDto> {
 /// the direct URLs have been persisted. The proxy URL contains a one-time path
 /// token, never the Jellyfin access token.
 pub fn rewrite_page_image_urls(page: &mut MediaItemPage, base: &Url, proxy_base: &str) {
-    fn rewrite(item: &mut MediaItemDto, base: &Url, proxy_base: &str) {
-        if let Some(url) = item.poster_url.as_deref() {
-            item.poster_url = proxy_media_url(proxy_base, base, url);
-        }
-        if let Some(url) = item.backdrop_url.as_deref() {
-            item.backdrop_url = proxy_media_url(proxy_base, base, url);
-        }
-    }
     if let Some(parent) = page.parent.as_mut() {
-        rewrite(parent, base, proxy_base);
+        rewrite_item_image_urls(parent, base, proxy_base);
     }
     for item in &mut page.items {
-        rewrite(item, base, proxy_base);
+        rewrite_item_image_urls(item, base, proxy_base);
+    }
+}
+
+/// The single-item form of [`rewrite_page_image_urls`], for a cached item read
+/// back outside a browse page.
+pub fn rewrite_item_image_urls(item: &mut MediaItemDto, base: &Url, proxy_base: &str) {
+    if let Some(url) = item.poster_url.as_deref() {
+        item.poster_url = proxy_media_url(proxy_base, base, url);
+    }
+    if let Some(url) = item.backdrop_url.as_deref() {
+        item.backdrop_url = proxy_media_url(proxy_base, base, url);
     }
 }
 

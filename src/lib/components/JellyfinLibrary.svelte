@@ -7,12 +7,14 @@
     type MediaServerSummary,
   } from "../api";
   import { providerById } from "../data/demo";
+  import { hasBackend } from "../ipc";
   import {
     formatLastSeen,
     hostFromUrl,
     jellyfinItemHref,
     mediaItemToTitle,
   } from "../jellyfin";
+  import { mediaDemoNotice } from "../media-demo";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -37,6 +39,10 @@
   let seenEpoch = 0;
 
   const jellyfin = providerById("jellyfin");
+  // The sample library only exists without a backend. A real connected
+  // server is not demo content even when the catalogue is in demo mode.
+  const backend = hasBackend();
+  const demoNotice = mediaDemoNotice("jellyfin", "library", backend);
   const connectedServers = $derived(
     app.mediaServers.filter(
       (server) => server.kind === "jellyfin" && server.tokenPresent,
@@ -193,7 +199,7 @@
       or a log line. A private LAN address needs your explicit permission
       before Marquee connects.
     </p>
-    {#if app.demo}
+    {#if demoNotice}
       <p class="setup-note preview-note">
         Browser preview. Use the Jellyfin panel in Settings to switch between
         setup, a sample library and an empty library.
@@ -247,11 +253,11 @@
     </div>
   </div>
 
-  {#if app.demo}
+  {#if demoNotice}
     <div class="notice-wrap">
       <DataNotice
-        title="Preview data"
-        body="This is a sample Jellyfin library. No server is contacted in the browser preview. Connect a real server in the desktop app to browse your own files."
+        title={demoNotice.title}
+        body={demoNotice.body}
         tone="info"
       />
     </div>

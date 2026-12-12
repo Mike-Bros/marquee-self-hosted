@@ -141,6 +141,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "media_playback_plan" => to_value(media::media_playback_plan(state, scope, &args).await?),
         "media_transcode_stop" => to_value(media::media_transcode_stop(state, scope, &args).await?),
         "media_progress_set" => to_value(media::media_progress_set(state, scope, &args).await?),
+        "media_continue_list" => to_value(media::media_continue_list(state, scope, &args).await?),
         "media_playback_open" => to_value(media::media_playback_open(state, scope, &args).await?),
         "media_server_open" => to_value(media::media_server_open(state, scope, &args).await?),
         "stremio_addon_add" => {

@@ -757,6 +757,23 @@ export interface MediaItemPage {
   fetchedAt: number;
 }
 
+export interface MediaContinueListInput {
+  limit?: number;
+}
+
+/** One saved media-server position for the Continue watching rail. */
+export interface MediaContinueEntry {
+  id: string;
+  serverId: string;
+  serverKind: MediaServerKind;
+  serverName: string;
+  item: MediaItem;
+  positionSec: number;
+  durationSec: number;
+  percent: number;
+  updatedAt: number;
+}
+
 export type DemoJellyfinState = "connected" | "empty" | "setup";
 export type DemoPlexState = "connected" | "empty" | "setup";
 
@@ -2300,6 +2317,20 @@ export async function mediaServerBrowse(
 ): Promise<MediaItemPage> {
   if (!hasBackend()) return demoMediaServerBrowse(input);
   return call<MediaItemPage>("media_server_browse", { input });
+}
+
+/**
+ * Saved media-server positions for the Continue watching rail. The server
+ * scopes the rows to the caller's tenant; the browser preview has no saved
+ * server positions, so it returns none and the catalogue entries stand alone.
+ */
+export async function mediaContinueList(
+  input?: MediaContinueListInput,
+): Promise<MediaContinueEntry[]> {
+  if (!hasBackend()) return [];
+  return call<MediaContinueEntry[]>("media_continue_list", {
+    input: input ?? null,
+  });
 }
 
 export async function extensionList(): Promise<ExtensionInfo[]> {

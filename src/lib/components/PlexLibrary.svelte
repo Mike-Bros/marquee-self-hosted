@@ -14,6 +14,7 @@
     mediaItemHref,
     mediaItemToTitle,
   } from "../jellyfin";
+  import { mediaDemoNotice } from "../media-demo";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
   import DataNotice from "./DataNotice.svelte";
@@ -40,6 +41,7 @@
 
   const plex = providerById("plex");
   const backend = hasBackend();
+  const demoNotice = mediaDemoNotice("plex", "library", backend);
   const connectedServers = $derived(
     app.mediaServers.filter(
       (entry) => entry.kind === "plex" && entry.tokenPresent,
@@ -358,11 +360,11 @@
     </div>
   </div>
 
-  {#if !backend}
+  {#if demoNotice}
     <div class="notice-wrap">
       <DataNotice
-        title="Preview data"
-        body="This is a sample Plex library. No Plex server is contacted in the browser preview. Connect a real server in the desktop app to browse your own files."
+        title={demoNotice.title}
+        body={demoNotice.body}
         tone="info"
       />
     </div>

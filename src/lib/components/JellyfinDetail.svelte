@@ -7,7 +7,9 @@
     type MediaItem,
   } from "../api";
   import { formatEpisodeCode, pluralize } from "../format";
+  import { hasBackend } from "../ipc";
   import { runtimeLabel } from "../jellyfin";
+  import { mediaDemoNotice } from "../media-demo";
   import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -62,6 +64,10 @@
       (item?.playedPercent ?? 0) > 0 &&
       (item?.playedPercent ?? 0) < 99,
   );
+  // The sample item only exists without a backend. A real server item is
+  // not demo content even when the catalogue is in demo mode.
+  const backend = hasBackend();
+  const demoNotice = mediaDemoNotice("jellyfin", "detail", backend);
 
   onMount(async () => {
     await app.initRuntime();
@@ -190,9 +196,8 @@
             </button>
           </div>
           <p class="deferred" id="jellyfin-playback-note">
-            {#if app.demo}
-              Demo mode plays a clearly labelled sample clip, not your
-              server file.
+            {#if demoNotice}
+              {demoNotice.playbackNote}
             {:else}
               Streams through Marquee. Progress reports to Jellyfin.
             {/if}
@@ -200,11 +205,11 @@
         </div>
       </header>
 
-      {#if app.demo}
+      {#if demoNotice}
         <div class="notice-wrap">
           <DataNotice
-            title="Preview data"
-            body="This item is a sample from the browser preview. A real server item opens from your own Jellyfin library."
+            title={demoNotice.title}
+            body={demoNotice.body}
             tone="info"
           />
         </div>

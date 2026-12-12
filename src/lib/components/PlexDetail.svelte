@@ -9,6 +9,7 @@
   import { formatEpisodeCode, pluralize } from "../format";
   import { hasBackend } from "../ipc";
   import { runtimeLabel } from "../jellyfin";
+  import { mediaDemoNotice } from "../media-demo";
   import { watchPath } from "../player/sources";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
@@ -34,6 +35,7 @@
   let seq = 0;
 
   const backend = hasBackend();
+  const demoNotice = mediaDemoNotice("plex", "detail", backend);
   const isSeries = $derived(item?.kind === "series");
   const seasons = $derived.by(() => {
     const values = episodes
@@ -222,21 +224,20 @@
             </button>
           </div>
           <p class="deferred" id="plex-playback-note">
-            {#if backend}
-              Streams through Marquee. Progress reports to Plex.
+            {#if demoNotice}
+              {demoNotice.playbackNote}
             {:else}
-              Browser preview plays a clearly labelled sample clip, not your
-              server file.
+              Streams through Marquee. Progress reports to Plex.
             {/if}
           </p>
         </div>
       </header>
 
-      {#if !backend}
+      {#if demoNotice}
         <div class="notice-wrap">
           <DataNotice
-            title="Preview data"
-            body="This item is a sample from the browser preview. A real server item opens from your own Plex library, and no Plex server is contacted here."
+            title={demoNotice.title}
+            body={demoNotice.body}
             tone="info"
           />
         </div>

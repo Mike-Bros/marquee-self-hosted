@@ -26,6 +26,7 @@
 //   started them. Another tenant polling, canceling or completing them gets
 //   the same typed refusal as an unknown handle.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,20 +39,21 @@ use crate::db::scoped::{self, Scope};
 use crate::db::Db;
 use crate::domain::{
     media_server_summary, new_media_server_id, parse_media_item_id_for, JellyfinQuickConnectPoll,
-    JellyfinQuickConnectStart, JellyfinQuickConnectStartInput, MediaItemPage, MediaProgressInput,
-    MediaProgressResult, MediaServerAddInput, MediaServerBrowseInput, MediaServerHealth,
-    MediaServerSummary,
+    JellyfinQuickConnectStart, JellyfinQuickConnectStartInput, MediaContinueEntryDto,
+    MediaContinueListInput, MediaItemPage, MediaProgressInput, MediaProgressResult,
+    MediaServerAddInput, MediaServerBrowseInput, MediaServerHealth, MediaServerSummary,
 };
 use crate::error::{AppError, AppResult};
 use crate::jellyfin::client::{JellyfinClient, PlaybackReport, PlaybackReportEvent};
 use crate::jellyfin::service::{
     complete_jellyfin_sign_in, jellyfin_transcode_session_ids, jellyfin_web_url, page_items,
-    rewrite_page_image_urls, JellyfinSessionStore, JellyfinSignInContext,
+    rewrite_item_image_urls, rewrite_page_image_urls, JellyfinSessionStore, JellyfinSignInContext,
 };
 use crate::player::{PlaybackDecoder, PlaybackKind, PlaybackPlan, PlaybackSourceLink};
 use crate::plex::auth::{best_connection, first_owned_server};
 use crate::plex::client::{plex_web_url, safe_burn_in_stream_id, PlexClient};
 use crate::plex::service::{
+    rewrite_item_image_urls as rewrite_plex_item_image_urls,
     rewrite_page_image_urls as rewrite_plex_image_urls, PlexPlaybackOptions,
 };
 use crate::security::keyring;
@@ -194,6 +196,13 @@ struct MediaTranscodeStopArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MediaProgressArgs {
     input: MediaProgressInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MediaContinueArgs {
+    #[serde(default)]
+    input: Option<MediaContinueListInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1227,6 +1236,85 @@ pub async fn media_progress_set(
     })
 }
 
+/// Saved media-server positions for the caller's Continue watching rail.
+///
+/// The rows are read through [`scoped::media_continue_list`], so both the
+/// playback row and its server row must belong to the caller's tenant. Only
+/// cached item metadata is returned, with artwork rewritten to the same-origin
+/// authenticated proxy. No token, upstream URL or other tenant's row can reach
+/// the response; artwork that cannot be proxied is dropped instead.
+pub async fn media_continue_list(
+    state: &AppState,
+    scope: Scope,
+    args: &Value,
+) -> AppResult<Vec<MediaContinueEntryDto>> {
+    let input: MediaContinueArgs = strict_input(args)?;
+    let limit = input
+        .input
+        .unwrap_or_default()
+        .limit
+        .unwrap_or(20)
+        .clamp(1, 50) as i64;
+    let rows = state
+        .db
+        .run(move |conn| scoped::media_continue_list(conn, scope, limit))
+        .await?;
+    let mut proxies: HashMap<String, Option<String>> = HashMap::new();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let crate::db::media::MediaContinueRecord {
+            server_id,
+            server_kind,
+            server_name,
+            server_base_url,
+            item,
+            position_sec,
+            duration_sec,
+            updated_at,
+        } = row;
+        let proxy = match proxies.get(&server_id) {
+            Some(value) => value.clone(),
+            None => {
+                let value = match read_token_scoped(scope, &server_kind, &server_id).await {
+                    Ok(token) => state
+                        .proxy
+                        .ensure(&server_id, &server_base_url, &token, &server_kind)
+                        .await
+                        .ok(),
+                    Err(_) => None,
+                };
+                proxies.insert(server_id.clone(), value.clone());
+                value
+            }
+        };
+        let mut item = item;
+        match (Url::parse(&server_base_url), proxy) {
+            (Ok(base), Some(proxy_base)) if server_kind == "plex" => {
+                rewrite_plex_item_image_urls(&mut item, &base, &proxy_base);
+            }
+            (Ok(base), Some(proxy_base)) => {
+                rewrite_item_image_urls(&mut item, &base, &proxy_base);
+            }
+            _ => {
+                item.poster_url = None;
+                item.backdrop_url = None;
+            }
+        }
+        entries.push(MediaContinueEntryDto {
+            id: item.id.clone(),
+            server_id,
+            server_kind,
+            server_name,
+            item,
+            position_sec,
+            duration_sec,
+            percent: crate::domain::percent(position_sec, duration_sec),
+            updated_at,
+        });
+    }
+    Ok(entries)
+}
+
 /// Validate a URL the browser is about to open. Only http or https, a host,
 /// no userinfo, and no token-carrying query name survives. The fixed Plex
 /// link additionally requires https.
@@ -1771,6 +1859,16 @@ mod integration_tests {
                     200,
                     r#"{"Id":"movie-1","Name":"A Film","Type":"Movie","ProductionYear":2024,"RunTimeTicks":72000000000,"ImageTags":{"Primary":"poster-tag"},"UserData":{"PlayedPercentage":0,"PlaybackPositionTicks":0}}"#,
                 )
+            } else if request.path.starts_with("/Users/user-1/Items?") {
+                Reply::json(
+                    200,
+                    r#"{"Items":[{"Id":"movie-1","Name":"A Film","Type":"Movie","ProductionYear":2024,"RunTimeTicks":72000000000,"ImageTags":{"Primary":"poster-tag"},"UserData":{"PlayedPercentage":0,"PlaybackPositionTicks":0}}],"TotalRecordCount":1}"#,
+                )
+            } else if request.path == "/Users/user-1/Items/view-movies" {
+                Reply::json(
+                    200,
+                    r#"{"Id":"view-movies","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies","ImageTags":{"Primary":"view-tag"}}"#,
+                )
             } else if request.path.starts_with("/Items/movie-1/PlaybackInfo") {
                 Reply::json(
                     200,
@@ -1887,7 +1985,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn all_sixteen_media_commands_refuse_a_missing_or_reserved_subject() {
+    async fn all_seventeen_media_commands_refuse_a_missing_or_reserved_subject() {
         let server = build_test_server("subject", None);
         let calls: Vec<String> = vec![
             r#"{"command":"media_server_list","args":{}}"#.to_string(),
@@ -1904,10 +2002,11 @@ mod integration_tests {
             r#"{"command":"media_playback_plan","args":{"serverId":"jf_x","itemId":"m1"}}"#.to_string(),
             r#"{"command":"media_transcode_stop","args":{"serverId":"jf_x","sessionId":"s1"}}"#.to_string(),
             r#"{"command":"media_progress_set","args":{"input":{"serverId":"jf_x","itemId":"m1","event":"progress","positionSec":1,"durationSec":10}}}"#.to_string(),
+            r#"{"command":"media_continue_list","args":{}}"#.to_string(),
             r#"{"command":"media_playback_open","args":{"serverId":"jf_x","itemId":"m1"}}"#.to_string(),
             r#"{"command":"media_server_open","args":{"serverId":"jf_x"}}"#.to_string(),
         ];
-        assert_eq!(calls.len(), 16);
+        assert_eq!(calls.len(), 17);
         for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
             for payload in &calls {
                 let (status, value, _) = invoke(&server, subject, payload).await;
@@ -1932,6 +2031,7 @@ mod integration_tests {
             r#"{"command":"jellyfin_quick_connect_start","args":{"input":{"baseUrl":"https://media.example.com","allowPrivateNetwork":true,"tenantId":999}}}"#,
             r#"{"command":"media_server_browse","args":{"input":{"serverId":"jf_x","tenantId":999}}}"#,
             r#"{"command":"media_progress_set","args":{"input":{"serverId":"jf_x","itemId":"m1","event":"progress","positionSec":1,"durationSec":10,"tenantId":999}}}"#,
+            r#"{"command":"media_continue_list","args":{"input":{"tenantId":999}}}"#,
             r#"{"command":"media_server_open","args":{"serverId":"jf_x","tenantId":999}}"#,
             r#"{"command":"media_server_list","args":{"tenantId":999}}"#,
             r#"{"command":"plex_pin_start","args":{"tenantId":999}}"#,
@@ -2012,6 +2112,24 @@ mod integration_tests {
         assert_eq!(page["items"].as_array().expect("items").len(), 1);
         assert_no_leak(&text, &[JELLYFIN_TOKEN, &base]);
 
+        // Browse the library once so the item metadata is cached, as the
+        // product UI does before it plays an item.
+        let (status, library, text) = invoke_cmd(
+            &server,
+            "alice",
+            "media_server_browse",
+            &format!(r#"{{"input":{{"serverId":"{server_id}","parentId":"view-movies"}}}}"#),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "unexpected body: {library}"
+        );
+        assert_eq!(library["items"].as_array().expect("library items").len(), 1);
+        assert_eq!(library["items"][0]["itemId"], serde_json::json!("movie-1"));
+        assert_no_leak(&text, &[JELLYFIN_TOKEN, &base]);
+
         let (status, plan, text) = invoke_cmd(
             &server,
             "alice",
@@ -2071,6 +2189,36 @@ mod integration_tests {
         )
         .await;
         assert_eq!(plan["resumePositionSec"], serde_json::json!(120));
+
+        // The Continue watching companion sees the saved position for the
+        // tenant that owns the server, and never for another tenant.
+        let (status, entries, text) =
+            invoke_cmd(&server, "alice", "media_continue_list", "{}").await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "unexpected body: {entries}"
+        );
+        let entries = entries.as_array().expect("media continue entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["id"],
+            serde_json::json!(format!("jellyfin:{server_id}:movie-1"))
+        );
+        assert_eq!(entries[0]["serverId"], serde_json::json!(server_id));
+        assert_eq!(entries[0]["serverKind"], serde_json::json!("jellyfin"));
+        assert_eq!(entries[0]["item"]["itemId"], serde_json::json!("movie-1"));
+        assert_eq!(entries[0]["positionSec"], serde_json::json!(120));
+        assert_eq!(entries[0]["durationSec"], serde_json::json!(7200));
+        assert_no_leak(&text, &[JELLYFIN_TOKEN, &base]);
+        let (status, bob_entries, _) =
+            invoke_cmd(&server, "bob", "media_continue_list", "{}").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(
+            bob_entries.as_array().expect("bob entries").len(),
+            0,
+            "bob must not see alice's saved media position"
+        );
 
         let (status, _, _) = invoke_cmd(
             &server,

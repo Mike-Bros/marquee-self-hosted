@@ -10,6 +10,7 @@
   import { catalogue } from "../data/catalogue.svelte";
   import { providerById, titleById } from "../data/demo";
   import { positionPercent } from "../format";
+  import { hasBackend } from "../ipc";
   import { jellyfinItemHref, mediaItemToTitle } from "../jellyfin";
   import { PLAYBACK_FILM_ID } from "../player/sources";
   import { router } from "../router.svelte";
@@ -58,6 +59,9 @@
   const sourceName = $derived(
     app.activeSource === "all" ? undefined : providerById(app.activeSource).name,
   );
+  // The media sample exists only without a backend. A real Jellyfin server
+  // is not preview data even when the catalogue is in demo mode.
+  const backend = hasBackend();
 
   // A streaming service gets its own shelves from TMDB discovery, the same
   // server-side path Browse uses. Local sources keep their client-side filter.
@@ -354,6 +358,7 @@
           providerId={entry.providerId}
           season={entry.season}
           episode={entry.episode}
+          mediaHref={entry.mediaHref}
         />
       {/each}
     {/if}
@@ -382,7 +387,7 @@
   {#if app.jellyfinConnected && (app.activeSource === "all" || serviceRequest)}
     <Rail
       title="From Jellyfin"
-      subtitle={`${jellyfinHome.server?.name ?? "Your server"}${app.demo ? " · Preview data" : ""}`}
+      subtitle={`${jellyfinHome.server?.name ?? "Your server"}${backend ? "" : " · Preview data"}`}
       seeAllPath="/jellyfin"
     >
       {#if jellyfinHome.status === "loading"}

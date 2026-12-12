@@ -755,6 +755,29 @@ pub struct MediaItemPage {
     pub fetched_at: i64,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct MediaContinueListInput {
+    pub limit: Option<u32>,
+}
+
+/// One saved media-server position for the Continue watching rail. It is a
+/// separate row shape from the catalogue continue entry because a media item
+/// is resolved by server and item id, not by a catalogue title id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaContinueEntryDto {
+    pub id: String,
+    pub server_id: String,
+    pub server_kind: String,
+    pub server_name: String,
+    pub item: MediaItemDto,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub percent: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaProgressInput {

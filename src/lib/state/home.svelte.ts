@@ -1,17 +1,27 @@
-import type { CatalogueContinueEntry, CatalogueTitle } from "../api";
+import {
+  mediaContinueList,
+  type CatalogueContinueEntry,
+  type CatalogueTitle,
+  type MediaContinueEntry,
+} from "../api";
 import { catalogue } from "../data/catalogue.svelte";
 import { formatAirDate } from "../format";
-import type { PlaybackProgress, ProviderId } from "../types";
+import { mediaItemToTitle } from "../jellyfin";
+import { watchPath } from "../player/sources";
+import type { PlaybackProgress, ProviderId, Title } from "../types";
 import { app } from "./app.svelte";
 import { continueWatching } from "./continue.svelte";
 
 export interface ResumeView {
-  title: CatalogueTitle;
+  title: Title;
   progress: PlaybackProgress;
   sourceLabel?: string;
   providerId?: ProviderId;
   season?: number;
   episode?: number;
+  /** Set for a media-server entry: the watch route that resumes it. */
+  mediaHref?: string;
+  updatedAt: number;
 }
 
 export interface UpNextView {
@@ -68,6 +78,52 @@ function toResume(entry: CatalogueContinueEntry): ResumeView | undefined {
     providerId: providerFor(entry.title),
     season: entry.progress?.season ?? undefined,
     episode: entry.progress?.episode ?? undefined,
+    updatedAt: entry.updatedAt,
+  };
+}
+
+/**
+ * Media artwork arrives as a same-origin proxy path such as `/media/<id>/...`.
+ * The card pipeline expects either a TMDB path or an absolute URL, so make the
+ * same-origin path absolute before it reaches that prefixing step.
+ */
+function mediaArtworkUrl(path: string | null | undefined): string {
+  if (!path) return "";
+  if (/^https?:\/\//i.test(path)) return path;
+  if (typeof window === "undefined") return path;
+  return new URL(path, window.location.origin).toString();
+}
+
+/**
+ * One saved media-server position as a Continue watching card. The card
+ * resumes through the watch route, where the playback plan reads the same
+ * tenant-scoped media_playback row. A server without a stored token is
+ * skipped: its card could not play.
+ */
+function toMediaResume(entry: MediaContinueEntry): ResumeView | undefined {
+  if (entry.positionSec <= 0 || entry.durationSec <= 0 || entry.percent >= 90) {
+    return undefined;
+  }
+  if (!["movie", "series", "episode"].includes(entry.item.kind)) {
+    return undefined;
+  }
+  const server = app.mediaServers.find((item) => item.id === entry.serverId);
+  if (!server?.tokenPresent) return undefined;
+  const title = mediaItemToTitle(entry.item);
+  title.posterPath = mediaArtworkUrl(title.posterPath);
+  title.backdropPath = mediaArtworkUrl(title.backdropPath || title.posterPath);
+  return {
+    title,
+    progress: {
+      positionMin: Math.round(entry.positionSec / 60),
+      totalMin: Math.round(entry.durationSec / 60),
+    },
+    sourceLabel: entry.serverName,
+    providerId: entry.serverKind,
+    season: entry.item.season ?? undefined,
+    episode: entry.item.episode ?? undefined,
+    mediaHref: watchPath(entry.id),
+    updatedAt: entry.updatedAt,
   };
 }
 
@@ -119,6 +175,20 @@ class HomeStore {
     const upNext: UpNextView[] = [];
     const seen = new Set<string>();
 
+    // The media companion is best effort: a failure leaves the catalogue
+    // entries in place instead of emptying the rail.
+    const mediaResume: ResumeView[] = [];
+    try {
+      const mediaEntries = await mediaContinueList({ limit: 20 });
+      if (seq !== this.seq) return;
+      for (const entry of mediaEntries) {
+        const item = toMediaResume(entry);
+        if (item) mediaResume.push(item);
+      }
+    } catch {
+      if (seq !== this.seq) return;
+    }
+
     for (const entry of continueWatching.entries) {
       if (seen.has(entry.title.id)) continue;
       if (isPartial(entry)) {
@@ -139,7 +209,9 @@ class HomeStore {
       }
     }
 
-    this.resume = resume;
+    this.resume = [...mediaResume, ...resume].sort(
+      (left, right) => right.updatedAt - left.updatedAt,
+    );
     this.upNext = upNext;
     this.status = "ready";
   }

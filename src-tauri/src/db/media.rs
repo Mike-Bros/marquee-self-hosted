@@ -149,6 +149,21 @@ pub struct MediaPlaybackRecord {
     pub updated_at: i64,
 }
 
+/// One saved media-server position joined with its server and cached item
+/// metadata. The base URL stays on the server side: it is needed to rewrite
+/// artwork through the same-origin proxy and is never part of a response.
+#[derive(Debug, Clone)]
+pub struct MediaContinueRecord {
+    pub server_id: String,
+    pub server_kind: String,
+    pub server_name: String,
+    pub server_base_url: String,
+    pub item: MediaItemDto,
+    pub position_sec: i64,
+    pub duration_sec: i64,
+    pub updated_at: i64,
+}
+
 pub fn get_playback(
     conn: &Connection,
     server_id: &str,

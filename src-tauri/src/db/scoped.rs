@@ -17,14 +17,15 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, TransactionBehav
 
 use crate::db::catalog::{escape_like, load_summaries_with_user_state, resolve_title_id};
 use crate::db::extensions::{map_row, ExtensionRow};
-use crate::db::media::{MediaPlaybackRecord, MediaServerRecord};
+use crate::db::media::{MediaContinueRecord, MediaPlaybackRecord, MediaServerRecord};
 use crate::db::now_secs;
 use crate::db::settings::AppSettings;
 use crate::domain::{
-    completion_threshold, episode_boundary_id, is_complete, parse_episode_boundary_id, percent,
-    valid_library_status, ContinueEntryDto, ContinueListInput, HistoryClearResult, HistoryEntryDto,
-    HistoryListInput, LibraryEntryDto, LibraryListInput, LibraryUpsertInput, NextUpDto,
-    ProgressSetInput, ProgressSummary, SeasonDetailDto, TitleDetail, TitleSummary,
+    completion_threshold, episode_boundary_id, is_complete, media_item_boundary_id,
+    parse_episode_boundary_id, percent, valid_library_status, ContinueEntryDto, ContinueListInput,
+    HistoryClearResult, HistoryEntryDto, HistoryListInput, LibraryEntryDto, LibraryListInput,
+    LibraryUpsertInput, MediaItemDto, NextUpDto, ProgressSetInput, ProgressSummary,
+    SeasonDetailDto, TitleDetail, TitleSummary,
 };
 use crate::error::{AppError, AppResult};
 
@@ -1603,6 +1604,73 @@ pub fn save_media_playback(
     Ok(())
 }
 
+/// Saved media-server positions for the caller's Continue watching rail.
+///
+/// The playback row and the server row must both belong to the caller's
+/// tenant, so a row that names another tenant's server cannot surface even if
+/// its tenant column was forged. The item metadata cache is joined through the
+/// owned server id. Played rows and rows without a position are left out.
+pub fn media_continue_list(
+    conn: &Connection,
+    scope: Scope,
+    limit: i64,
+) -> AppResult<Vec<MediaContinueRecord>> {
+    let limit = limit.clamp(1, 50);
+    let mut statement = conn.prepare(
+        "SELECT mp.server_id, ms.kind, ms.name, ms.base_url,
+                mi.item_id, mi.kind, mi.title, mi.year, mi.overview,
+                mi.poster_url, mi.backdrop_url, mi.runtime_sec, mi.parent_id,
+                mi.series_id, mi.season_number, mi.episode_number,
+                mi.played_percent, mi.library_type, mi.last_synced_at,
+                mp.position_sec, mp.duration_sec, mp.updated_at
+         FROM media_playback mp
+         JOIN media_servers ms
+           ON ms.id = mp.server_id AND ms.tenant_id = mp.tenant_id
+         JOIN media_items mi
+           ON mi.server_id = mp.server_id AND mi.item_id = mp.item_id
+         WHERE mp.tenant_id = ?1
+           AND ms.tenant_id = ?1
+           AND mp.played = 0
+           AND mp.position_sec > 0
+         ORDER BY mp.updated_at DESC, mp.server_id ASC, mp.item_id ASC
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map(rusqlite::params![scope.tenant_id, limit], |row| {
+        let server_id: String = row.get(0)?;
+        let server_kind: String = row.get(1)?;
+        let item_id: String = row.get(4)?;
+        Ok(MediaContinueRecord {
+            item: MediaItemDto {
+                id: media_item_boundary_id(&server_kind, &server_id, &item_id),
+                server_id: server_id.clone(),
+                item_id,
+                kind: row.get(5)?,
+                title: row.get(6)?,
+                year: row.get(7)?,
+                overview: row.get(8)?,
+                poster_url: row.get(9)?,
+                backdrop_url: row.get(10)?,
+                runtime_sec: row.get(11)?,
+                parent_id: row.get(12)?,
+                series_id: row.get(13)?,
+                season: row.get(14)?,
+                episode: row.get(15)?,
+                played_percent: row.get(16)?,
+                library_type: row.get(17)?,
+                last_synced_at: row.get(18)?,
+            },
+            server_id,
+            server_kind,
+            server_name: row.get(2)?,
+            server_base_url: row.get(3)?,
+            position_sec: row.get(19)?,
+            duration_sec: row.get(20)?,
+            updated_at: row.get(21)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1755,6 +1823,92 @@ mod tests {
             Ok(())
         })
         .expect("library scope");
+    }
+
+    #[test]
+    fn media_continue_list_is_scoped_to_the_tenant_that_owns_the_server() {
+        let db = Db::open_in_memory().expect("db");
+        let alice = claim(&db, "alice");
+        let bob = claim(&db, "bob");
+        db.with_conn(|conn| {
+            insert_media_server(
+                conn,
+                alice,
+                &MediaServerRecord {
+                    id: "jf_shared".to_string(),
+                    kind: "jellyfin".to_string(),
+                    name: "Living Room".to_string(),
+                    base_url: "http://127.0.0.1:8096".to_string(),
+                    user_id: "user-1".to_string(),
+                    user_name: Some("alex".to_string()),
+                    server_version: None,
+                    movie_libraries: None,
+                    show_libraries: None,
+                    created_at: 1,
+                    last_seen_at: None,
+                },
+            )?;
+            crate::db::media::upsert_items(
+                conn,
+                "jf_shared",
+                &[MediaItemDto {
+                    id: "jellyfin:jf_shared:movie-1".to_string(),
+                    server_id: "jf_shared".to_string(),
+                    item_id: "movie-1".to_string(),
+                    kind: "movie".to_string(),
+                    title: "A Film".to_string(),
+                    year: Some(2024),
+                    overview: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    runtime_sec: Some(100),
+                    parent_id: None,
+                    series_id: None,
+                    season: None,
+                    episode: None,
+                    played_percent: None,
+                    library_type: None,
+                    last_synced_at: 1,
+                }],
+                1,
+            )?;
+            save_media_playback(
+                conn,
+                alice,
+                &MediaPlaybackRecord {
+                    server_id: "jf_shared".to_string(),
+                    item_id: "movie-1".to_string(),
+                    position_sec: 30,
+                    duration_sec: 100,
+                    played: false,
+                    play_session_id: None,
+                    updated_at: 2,
+                },
+            )?;
+
+            let entries = media_continue_list(conn, alice, 20)?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].item.title, "A Film");
+            assert_eq!(entries[0].position_sec, 30);
+            assert!(media_continue_list(conn, bob, 20)?.is_empty());
+
+            // A row whose tenant column names bob but whose server belongs to
+            // alice must not surface: the query joins the server on the same
+            // tenant as the playback row.
+            conn.execute(
+                "INSERT INTO media_playback
+                   (tenant_id, server_id, item_id, position_sec, duration_sec, played,
+                    play_session_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6)",
+                rusqlite::params![bob.tenant_id, "jf_shared", "movie-1", 50, 100, 3],
+            )?;
+            assert!(
+                media_continue_list(conn, bob, 20)?.is_empty(),
+                "a forged tenant column must not surface another tenant's server"
+            );
+            Ok(())
+        })
+        .expect("media continue scope");
     }
 
     #[test]
