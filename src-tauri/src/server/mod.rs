@@ -2,6 +2,7 @@ pub mod browser_check;
 pub mod config;
 pub mod console;
 pub mod dispatch;
+pub mod external_open;
 pub mod front_proxy;
 pub mod media;
 pub mod media_proxy;
@@ -657,7 +658,7 @@ mod tests {
             .router
             .clone()
             .oneshot(invoke_request(
-                r#"{"command":"extension_open","args":{"extensionId":"pack-1"}}"#,
+                r#"{"command":"fork_registry_preview","args":{"source":"https://example.com/registry.json"}}"#,
             ))
             .await
             .expect("response");
@@ -1645,6 +1646,52 @@ mod tests {
             .expect("seed verifiable extension");
     }
 
+    /// Install one enabled community pstream package in one tenant whose
+    /// resolve returns the given embed links and no streams. The embed URLs
+    /// are test constants only.
+    fn seed_openable_extension(server: &TestServer, tenant_id: i64, id: &str, embeds: &[&str]) {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                let manifest = extension_manifest(id, "Open Pack");
+                let embed_list = embeds
+                    .iter()
+                    .map(|url| format!("\"{url}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let code = format!(
+                    "const marker = \"{EXTENSION_CODE_SENTINEL}\";\n\
+                     globalThis.marquee = {{\n\
+                       \"pstream.resolve\": () => ({{ streams: [], embeds: [{embed_list}] }}),\n\
+                       \"pstream.embed\": async () => null\n\
+                     }};"
+                );
+                let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(code.as_bytes()));
+                conn.execute(
+                    "INSERT INTO extensions
+                       (tenant_id, id, name, version, api_version, manifest_json, code,
+                        code_sha256, trust, enabled, storage_kb, installed_at, updated_at)
+                     VALUES (?1, ?2, 'Open Pack', '1.0.0', '1.1', ?3, ?4, ?5,
+                             'community', 1, 128, 100, 200)",
+                    rusqlite::params![tenant_id, id, manifest, code.as_bytes(), sha],
+                )?;
+                conn.execute(
+                    "INSERT INTO extension_storage
+                       (tenant_id, extension_id, key, value, value_bytes, updated_at)
+                     VALUES (?1, ?2, 'blob', ?3, ?4, 0)",
+                    rusqlite::params![
+                        tenant_id,
+                        id,
+                        EXTENSION_STORAGE_SENTINEL.as_bytes(),
+                        EXTENSION_STORAGE_SENTINEL.len() as i64
+                    ],
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .expect("seed openable extension");
+    }
+
     fn extension_ids(items: &serde_json::Value) -> Vec<String> {
         items
             .as_array()
@@ -2134,18 +2181,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extension_open_fork_and_cloudstream_commands_stay_not_implemented() {
+    async fn still_unimplemented_commands_stay_not_implemented() {
         let server = build_test_server("extension-501");
+        // extension_open, player_source_open and offer_open now run on the
+        // web surface. Everything listed here stays at 501 in this slice.
         for command in [
-            "extension_open",
             "fork_registry_preview",
             "fork_registry_import",
             "cloudstream_preview",
             "cloudstream_import",
             "player_native_open",
             "player_native_command",
-            "player_source_open",
             "update_feed_probe",
+            "image_cache_resolve",
+            "image_cache_stats",
         ] {
             let payload = format!(r#"{{"command":"{command}","args":{{}}}}"#);
             let (status, value) = invoke_json(&server, "alice", &payload).await;
@@ -2160,6 +2209,322 @@ mod tests {
 
     fn browser_check_command(command: &str, args: &str) -> String {
         format!(r#"{{"command":"{command}","args":{args}}}"#)
+    }
+
+    fn extension_open_payload(extension_id: &str, embed_index: i64) -> String {
+        format!(
+            r#"{{"command":"extension_open","args":{{"input":{{"extensionId":"{extension_id}","tmdbId":550,"type":"movie","embedIndex":{embed_index}}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn external_open_commands_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("external-open-subject");
+        let payloads = [
+            extension_open_payload("test.alice.open", 0),
+            format!(
+                r#"{{"command":"player_source_open","args":{{"titleId":"{PUBLIC_DOMAIN_TITLE}"}}}}"#
+            ),
+            r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"netflix","offerLink":"https://www.netflix.com/search?q=Fight+Club","kind":"search"}}}"#
+                .to_string(),
+        ];
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            for payload in &payloads {
+                let (status, value) = invoke_json(&server, subject, payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused for {payload}: {value}"
+                );
+                assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+            }
+        }
+        // No front proxy proof at all is refused before dispatch too.
+        for payload in &payloads {
+            let request = HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/invoke")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(TestBody::from(payload.clone()))
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "an external open without proof must be refused: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_open_resolves_the_embed_by_index_in_the_callers_tenant() {
+        let server = build_test_server("extension-open-flow");
+        let alice = claim_tenant(&server, "alice");
+        let bob = claim_tenant(&server, "bob");
+        seed_openable_extension(
+            &server,
+            alice,
+            "test.alice.open",
+            &[
+                "https://media.example.com/first",
+                "https://media.example.com/second",
+            ],
+        );
+        seed_openable_extension(
+            &server,
+            bob,
+            "test.alice.open",
+            &["https://media.example.com/bob-only"],
+        );
+
+        // The page sends ids and an index only. Rust re-runs the resolve in
+        // the caller's tenant and returns the picked row.
+        let (status, opened) = invoke_json(
+            &server,
+            "alice",
+            &extension_open_payload("test.alice.open", 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://media.example.com/second")
+        );
+        assert_eq!(
+            opened["displayHost"],
+            serde_json::json!("media.example.com")
+        );
+        let wire = opened.to_string();
+        assert!(!wire.contains("media.example.com/first"), "{wire}");
+        assert!(!wire.contains(EXTENSION_CODE_SENTINEL), "{wire}");
+        assert!(!wire.contains(EXTENSION_MANIFEST_SENTINEL), "{wire}");
+        assert!(!wire.contains(EXTENSION_STORAGE_SENTINEL), "{wire}");
+
+        // The same id in the other tenant resolves that tenant's own row.
+        let (status, opened) = invoke_json(
+            &server,
+            "bob",
+            &extension_open_payload("test.alice.open", 0),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://media.example.com/bob-only")
+        );
+
+        // An unknown id and an out of range index answer not found.
+        for payload in [
+            extension_open_payload("test.missing.open", 0),
+            extension_open_payload("test.alice.open", 9),
+        ] {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{payload}: {value}");
+            assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+            assert!(!value.to_string().contains("media.example.com"), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_open_refuses_a_token_bearing_embed_without_echoing_it() {
+        let server = build_test_server("extension-open-token");
+        let alice = claim_tenant(&server, "alice");
+        let secret = "EMBED_SECRET_SENTINEL";
+        seed_openable_extension(
+            &server,
+            alice,
+            "test.alice.token",
+            &[&format!("https://media.example.com/watch?token={secret}")],
+        );
+        seed_openable_extension(
+            &server,
+            alice,
+            "test.alice.encoded",
+            &[&format!(
+                "https://media.example.com/watch?x=1%26token%3D{secret}"
+            )],
+        );
+        // A non-https embed never survives resolve validation, so the index
+        // answers not found instead of an openable link.
+        seed_openable_extension(
+            &server,
+            alice,
+            "test.alice.plain",
+            &["http://media.example.com/watch"],
+        );
+        for id in ["test.alice.token", "test.alice.encoded"] {
+            let (status, value) =
+                invoke_json(&server, "alice", &extension_open_payload(id, 0)).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{id} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+            assert!(!value.to_string().contains(secret), "{value}");
+            assert!(!value.to_string().contains("media.example.com"), "{value}");
+        }
+        let (status, value) = invoke_json(
+            &server,
+            "alice",
+            &extension_open_payload("test.alice.plain", 0),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert!(!value.to_string().contains("media.example.com"), "{value}");
+    }
+
+    #[tokio::test]
+    async fn external_open_arguments_refuse_smuggled_fields_at_both_levels() {
+        let server = build_test_server("external-open-strict");
+        let secret = "SMUGGLED_SECRET_SENTINEL";
+        let payloads = [
+            // Empty args for all three.
+            r#"{"command":"extension_open","args":{}}"#.to_string(),
+            r#"{"command":"player_source_open","args":{}}"#.to_string(),
+            r#"{"command":"offer_open","args":{}}"#.to_string(),
+            // Top level smuggles beside the documented shape.
+            r#"{"command":"extension_open","args":{"input":{"extensionId":"test.alice.open","tmdbId":550,"type":"movie","embedIndex":0},"url":"https://evil.example/x"}"#
+                .to_string(),
+            format!(
+                r#"{{"command":"player_source_open","args":{{"titleId":"{PUBLIC_DOMAIN_TITLE}","tenantId":9,"token":"{secret}"}}}}"#
+            ),
+            r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"netflix"},"tenantId":9}}"#
+                .to_string(),
+            // Nested input smuggles.
+            r#"{"command":"extension_open","args":{"input":{"extensionId":"test.alice.open","tmdbId":550,"type":"movie","embedIndex":0,"headers":{"Authorization":"Bearer x"},"path":"D:\\media\\pack.js"}}}"#
+                .to_string(),
+            r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"netflix","token":"abc","subject":"bob"}}}"#
+                .to_string(),
+            // The desktop flat shape is not the web input shape for
+            // extension_open: a bare externalUrl answers validation.
+            r#"{"command":"extension_open","args":{"extensionId":"test.alice.open","externalUrl":"https://media.example.com/second"}}"#
+                .to_string(),
+            // Invalid values.
+            r#"{"command":"player_source_open","args":{"titleId":"   "}}"#.to_string(),
+            r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"netflix","kind":"bogus"}}}"#
+                .to_string(),
+            extension_open_payload("test.alice.open", -1),
+        ];
+        for payload in &payloads {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+            assert!(!value.to_string().contains(secret), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn player_source_open_returns_the_builtin_source_page() {
+        let server = build_test_server("player-source-open");
+        let payload = format!(
+            r#"{{"command":"player_source_open","args":{{"titleId":"{PUBLIC_DOMAIN_TITLE}"}}}}"#
+        );
+        let (status, opened) = invoke_json(&server, "alice", &payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://archive.org/details/night-of-the-living-dead-1968_202508")
+        );
+        assert_eq!(opened["displayHost"], serde_json::json!("archive.org"));
+        let wire = opened.to_string();
+        let lower = wire.to_ascii_lowercase();
+        for needle in ["token", "api_key", "authorization", "secret", "password"] {
+            assert!(
+                !lower.contains(needle),
+                "the answer carries {needle}: {wire}"
+            );
+        }
+
+        let (status, value) = invoke_json(
+            &server,
+            "alice",
+            r#"{"command":"player_source_open","args":{"titleId":"builtin:not-a-source"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(value["code"], serde_json::json!("PLAYBACK_REJECTED"));
+    }
+
+    #[tokio::test]
+    async fn offer_open_returns_the_provider_page_and_refuses_token_links() {
+        let server = build_test_server("offer-open-flow");
+        let secret = "OFFER_SECRET_SENTINEL";
+
+        // A provided provider search link for an uncatalogued title answers
+        // the verified search page, exactly as on desktop.
+        let search = r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"netflix","offerLink":"https://www.netflix.com/search?q=Fight+Club","kind":"search"}}}"#;
+        let (status, opened) = invoke_json(&server, "alice", search).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://www.netflix.com/search?q=Fight+Club")
+        );
+        assert_eq!(opened["provider"], serde_json::json!("netflix"));
+        assert_eq!(opened["providerName"], serde_json::json!("Netflix"));
+        assert_eq!(opened["kind"], serde_json::json!("search"));
+        assert_eq!(opened["displayHost"], serde_json::json!("www.netflix.com"));
+
+        // A catalogued title with no provided link answers the provider
+        // search for the stored display name.
+        let _boundary = seed_series_title(&server);
+        let stored = r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:tv:900","providerId":"max"}}}"#;
+        let (status, opened) = invoke_json(&server, "alice", stored).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://play.max.com/search?q=Scoped+Show")
+        );
+        assert_eq!(opened["kind"], serde_json::json!("search"));
+
+        // Token-bearing, credential-bearing and non-https provided links
+        // are refused, and no refusal echoes the secret or the URL.
+        for link in [
+            format!("https://www.netflix.com/search?q=x&token={secret}"),
+            format!("https://www.netflix.com/search?q=x%26token%3D{secret}"),
+            format!("https://www.netflix.com/search?q=x#access_token={secret}"),
+            format!("https://user:{secret}@www.netflix.com/search?q=x"),
+            "http://www.netflix.com/search?q=x".to_string(),
+            "javascript:alert(1)".to_string(),
+        ] {
+            let payload = format!(
+                r#"{{"command":"offer_open","args":{{"input":{{"titleId":"tmdb:movie:550","providerId":"netflix","offerLink":"{link}","kind":"search"}}}}}}"#
+            );
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                value["code"],
+                serde_json::json!("OFFER_URL_REJECTED"),
+                "{link}: {value}"
+            );
+            assert!(!value.to_string().contains(secret), "{value}");
+            assert!(!value.to_string().contains("netflix.com/search"), "{value}");
+            assert_ne!(status, StatusCode::OK);
+        }
+
+        // An unknown provider and an unknown title without a provided link
+        // keep their honest desktop answers.
+        let unknown_provider = r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:550","providerId":"not-a-provider"}}}"#;
+        let (status, value) = invoke_json(&server, "alice", unknown_provider).await;
+        assert_eq!(
+            value["code"],
+            serde_json::json!("OFFER_UNAVAILABLE"),
+            "{value}"
+        );
+        assert_ne!(status, StatusCode::OK);
+
+        let unknown_title = r#"{"command":"offer_open","args":{"input":{"titleId":"tmdb:movie:404404","providerId":"netflix"}}}"#;
+        let (status, value) = invoke_json(&server, "alice", unknown_title).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
     }
 
     /// A mock upstream behind a challenge page. It answers the stream only

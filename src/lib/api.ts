@@ -1031,6 +1031,22 @@ export interface ExtensionPlanInput {
   startPositionSec?: number | null;
 }
 
+/**
+ * One web-mode source-link open. The page sends the extension id, the
+ * title ids and the index of one `embeds` row, never a URL: the web
+ * backend re-runs the package resolve in the caller's tenant and returns
+ * the validated link for the browser to open.
+ */
+export interface ExtensionOpenLinkInput {
+  extensionId: string;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  imdbId?: string | null;
+  embedIndex: number;
+}
+
 export interface ExtensionVerifyInput {
   extensionId: string;
   tmdbId: number;
@@ -1826,7 +1842,12 @@ export async function offerOpen(input: OfferOpenInput): Promise<OfferOpenResult>
       diagnosticsId: "browser-preview",
     });
   }
-  return call<OfferOpenResult>("offer_open", { input });
+  const result = await call<OfferOpenResult>("offer_open", { input });
+  // The desktop backend opens the offer page itself. The web backend
+  // returns the validated token-free URL and the browser opens it here.
+  // The page is only ever opened, never embedded or played.
+  if (isWebBackend()) openExternalUrl(result.url);
+  return result;
 }
 
 export interface MediaPlaybackPlanOptions {
@@ -2100,7 +2121,11 @@ export async function playerSourceOpen(
       displayHost: new URL(plan.sourcePage).hostname,
     };
   }
-  return call<PlayerSourceOpenResult>("player_source_open", { titleId });
+  const result = await call<PlayerSourceOpenResult>("player_source_open", { titleId });
+  // The desktop backend opens the source page itself. The web backend
+  // returns the validated token-free URL and the browser opens it here.
+  if (isWebBackend()) openExternalUrl(result.url);
+  return result;
 }
 
 export async function settingsGet(): Promise<AppSettings> {
@@ -2445,6 +2470,32 @@ export async function extensionOpen(
     extensionId,
     externalUrl: trimmed,
   });
+}
+
+/**
+ * Web-mode source-link open by index. Only the web backend is called here:
+ * on desktop the Tauri command above keeps its URL shape, and the pstream
+ * helper branches to this function only when `isWebBackend()` holds. The
+ * web backend returns the validated token-free URL and the browser opens
+ * it here, under the same guard as `media_server_open`.
+ */
+export async function extensionOpenLink(
+  input: ExtensionOpenLinkInput,
+): Promise<PlayerSourceOpenResult> {
+  const imdbId = input.imdbId?.trim();
+  const result = await call<PlayerSourceOpenResult>("extension_open", {
+    input: {
+      extensionId: input.extensionId,
+      tmdbId: input.tmdbId,
+      type: input.type,
+      season: input.type === "series" ? (input.season ?? null) : null,
+      episode: input.type === "series" ? (input.episode ?? null) : null,
+      imdbId: imdbId && imdbId.length > 0 ? imdbId : null,
+      embedIndex: input.embedIndex,
+    },
+  });
+  if (isWebBackend()) openExternalUrl(result.url);
+  return result;
 }
 
 export async function extensionLogs(

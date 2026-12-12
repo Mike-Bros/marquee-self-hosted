@@ -1,5 +1,10 @@
-import { ApiCallError, extensionOpen, type PstreamPickerStream } from "./api";
-import { hasBackend } from "./ipc";
+import {
+  ApiCallError,
+  extensionOpen,
+  extensionOpenLink,
+  type PstreamPickerStream,
+} from "./api";
+import { hasBackend, isWebBackend } from "./ipc";
 
 export function pstreamQualityLabel(item: PstreamPickerStream): string {
   const kind = item.kind.toUpperCase();
@@ -30,11 +35,41 @@ export function isPublicHttpsUrl(raw: string): boolean {
   return true;
 }
 
+export interface PstreamExternalOpen {
+  extensionId: string;
+  embedIndex: number;
+  tmdbId: number;
+  type: "movie" | "series";
+  season?: number | null;
+  episode?: number | null;
+  imdbId?: string | null;
+  /** The picked embed URL. Only the desktop and preview paths use it. */
+  externalUrl: string;
+}
+
+/**
+ * Open one source link in the browser. In web mode the page sends the
+ * extension id, the title ids and the embed index only, and the web
+ * backend re-resolves the link in Rust and returns it for the browser to
+ * open. On desktop the existing URL shape goes to the Tauri command,
+ * which opens it and validates again in Rust. With no backend, a public
+ * https URL opens directly as the preview fallback.
+ */
 export async function openPstreamExternalUrl(
-  extensionId: string,
-  rawUrl: string,
+  input: PstreamExternalOpen,
 ): Promise<{ url: string; displayHost: string }> {
-  const trimmed = rawUrl.trim();
+  if (isWebBackend()) {
+    return extensionOpenLink({
+      extensionId: input.extensionId,
+      tmdbId: input.tmdbId,
+      type: input.type,
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      imdbId: input.imdbId ?? null,
+      embedIndex: input.embedIndex,
+    });
+  }
+  const trimmed = input.externalUrl.trim();
   if (!isPublicHttpsUrl(trimmed)) {
     throw new ApiCallError({
       code: "EXT_INVALID",
@@ -64,5 +99,5 @@ export async function openPstreamExternalUrl(
     }
     return { url: trimmed, displayHost };
   }
-  return extensionOpen(extensionId, trimmed);
+  return extensionOpen(input.extensionId, trimmed);
 }

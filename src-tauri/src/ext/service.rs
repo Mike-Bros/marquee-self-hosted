@@ -1391,6 +1391,73 @@ impl ExtensionService {
         })
     }
 
+    /// The web-surface form of `open`. The page never names a URL: it hands
+    /// back the extension id and the index of one `embeds` row from its
+    /// `pstream.resolve` answer, and Rust re-runs that resolve in the
+    /// caller's tenant and picks the row itself. The row lookup binds the
+    /// tenant in the same statement, so a cross-tenant id answers exactly
+    /// like an unknown one. The picked link must pass the desktop public
+    /// https rule plus the token-free query and fragment scan. Only the
+    /// validated URL and its host leave here; no header, storage value or
+    /// local path ever does. The caller passes resolve arguments built from
+    /// ids, a media type and page numbers only.
+    pub async fn open_link_scoped(
+        &self,
+        scope: Scope,
+        extension_id: String,
+        embed_index: usize,
+        args: Value,
+    ) -> AppResult<ExtensionOpenResult> {
+        let id = extension_id.clone();
+        self.db
+            .run(move |conn| {
+                let row = crate::db::scoped::extension_get(conn, scope, &id)?
+                    .ok_or_else(|| AppError::not_found("That extension is not installed."))?;
+                if !row.enabled {
+                    return Err(AppError::extension_disabled());
+                }
+                if row.trust != "builtin" && row.trust != "community" {
+                    return Err(AppError::extension_untrusted());
+                }
+                Ok::<_, AppError>(())
+            })
+            .await?;
+        let run = self
+            .run_scoped(
+                scope,
+                extension_id,
+                "pstream.resolve".to_string(),
+                Some(args),
+            )
+            .await?;
+        let embed = run
+            .embeds
+            .get(embed_index)
+            .cloned()
+            .ok_or_else(|| AppError::not_found("That source link is not available."))?;
+        if embed.len() > 4096 {
+            return Err(AppError::extension_denied(
+                "That source link is not a public https link.",
+            ));
+        }
+        let url = crate::ext::net::public_https_url(&embed).ok_or_else(|| {
+            AppError::extension_denied("That source link is not a public https link.")
+        })?;
+        if crate::ext::net::url_has_token_param(&url) {
+            return Err(AppError::extension_denied(
+                "That source link is not a public https link.",
+            ));
+        }
+        let display = url.host_str().unwrap_or_default().to_string();
+        if display.is_empty() {
+            return Err(AppError::extension_invalid("That source link has no host."));
+        }
+        Ok(ExtensionOpenResult {
+            url: url.to_string(),
+            display_host: display,
+        })
+    }
+
     pub async fn plan(
         &self,
         proxy: Arc<PstreamProxy>,

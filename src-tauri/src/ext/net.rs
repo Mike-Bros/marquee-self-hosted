@@ -114,6 +114,86 @@ pub fn public_https_url(raw: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
+/// Query or fragment parameter names that carry a credential. A URL the
+/// browser is asked to open must never carry one under any of these names.
+const TOKEN_PARAM_NAMES: &[&str] = &[
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "x-plex-token",
+    "x-emby-token",
+];
+
+/// The same names with their separators, for scanning decoded text where no
+/// pair boundary survives parsing.
+const TOKEN_PARAM_NEEDLES: &[&str] = &[
+    "api_key=",
+    "apikey=",
+    "access_token=",
+    "x-plex-token=",
+    "x-emby-token=",
+    "token=",
+];
+
+/// True when a URL query or fragment carries a token-shaped parameter name.
+/// The scan covers the fragment after '#' as well as the query, because web
+/// app links keep their parameters there. Percent-encoded separators are
+/// decoded before the scan, repeatedly, so a name hidden behind `%3D`,
+/// `%26` or a double encoding still answers true. The scan is name based
+/// only: a token embedded in the path is out of scope, as on desktop.
+pub fn url_has_token_param(url: &reqwest::Url) -> bool {
+    let mut segments: Vec<&str> = Vec::new();
+    if let Some(query) = url.query() {
+        segments.push(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        segments.push(fragment.rsplit('?').next().unwrap_or(fragment));
+        segments.push(fragment);
+    }
+    for segment in &segments {
+        if segment_has_token_param(segment) {
+            return true;
+        }
+        let mut current = (*segment).to_string();
+        for _ in 0..3 {
+            match percent_decode_path(&current) {
+                Some(decoded) if decoded != current => {
+                    if segment_has_token_param(&decoded) {
+                        return true;
+                    }
+                    current = decoded;
+                }
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn segment_has_token_param(segment: &str) -> bool {
+    for (name, value) in url::form_urlencoded::parse(segment.as_bytes()) {
+        let name = name.to_ascii_lowercase();
+        if TOKEN_PARAM_NAMES.contains(&name.as_str()) {
+            return true;
+        }
+        // A percent-encoded equals sign (%3D) decodes into the name or the
+        // value, so the pair parses with no literal separator and the name
+        // check above misses it. Rebuild the decoded pair and scan that too.
+        let reconstructed = format!("{name}={value}").to_ascii_lowercase();
+        if TOKEN_PARAM_NEEDLES
+            .iter()
+            .any(|needle| reconstructed.contains(needle))
+        {
+            return true;
+        }
+    }
+    let lowered = segment.to_ascii_lowercase();
+    TOKEN_PARAM_NEEDLES
+        .iter()
+        .any(|needle| lowered.contains(needle))
+}
+
 pub fn is_private_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
@@ -250,6 +330,35 @@ mod tests {
         assert!(HostRule::parse("https://localhost/x").is_none());
         assert!(HostRule::parse("https://192.168.50.2/x").is_none());
         assert!(HostRule::parse("http://example.com/x").is_none());
+    }
+
+    #[test]
+    fn token_param_scan_covers_query_fragment_and_encoded_separators() {
+        for raw in [
+            "https://media.example.com/watch?token=abc",
+            "https://media.example.com/watch?x=1&access_token=abc",
+            "https://media.example.com/watch?API_KEY=abc",
+            "https://media.example.com/watch?x=1&x-plex-token=abc",
+            "https://media.example.com/web/#details?token=abc",
+            "https://media.example.com/watch#access_token=abc",
+            "https://media.example.com/watch?token%3Dabc",
+            "https://media.example.com/watch?x=1%26token%3Dabc",
+            "https://media.example.com/watch?token%253Dabc",
+            "https://media.example.com/watch?%74oken=abc",
+            "https://media.example.com/watch?x=1#/details?api_key=abc",
+        ] {
+            let url = reqwest::Url::parse(raw).expect("parse");
+            assert!(url_has_token_param(&url), "{raw}");
+        }
+        for raw in [
+            "https://media.example.com/watch?q=Fight+Club",
+            "https://www.themoviedb.org/movie/550/watch?locale=US",
+            "https://media.example.com/web/#/details?id=movie-1",
+            "https://media.example.com/watch",
+        ] {
+            let url = reqwest::Url::parse(raw).expect("parse");
+            assert!(!url_has_token_param(&url), "{raw}");
+        }
     }
 
     #[test]

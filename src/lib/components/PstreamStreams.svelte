@@ -681,10 +681,20 @@
     router.navigate(watchPath(titleId));
   }
 
-  async function openEmbed(extensionId: string, url: string): Promise<void> {
-    openingId = `${extensionId}:${url}`;
+  async function openEmbed(embed: PlayableEmbed): Promise<void> {
+    if (!tmdbId || tmdbId <= 0) return;
+    openingId = `${embed.extensionId}:${embed.embedIndex}`;
     try {
-      const opened = await openPstreamExternalUrl(extensionId, url);
+      const opened = await openPstreamExternalUrl({
+        extensionId: embed.extensionId,
+        embedIndex: embed.embedIndex,
+        tmdbId,
+        type: mediaType,
+        season,
+        episode,
+        imdbId,
+        externalUrl: embed.url,
+      });
       app.showNotice({
         tone: "info",
         title: "Source link opened",
@@ -762,7 +772,7 @@
         <span class="tag handoff"><Icon name="external" size={11} /> Web link</span>
         {#if embed.canPlay}
           <span class="tag handoff-note">Plays in Marquee</span>
-        {:else if desktop}
+        {:else if backend}
           <span class="tag handoff-note">Opens in browser</span>
         {:else}
           <span class="tag handoff-note">Handoff unavailable</span>
@@ -786,11 +796,11 @@
       <button
         class="button-line pstream-open"
         type="button"
-        onclick={() => void openEmbed(embed.extensionId, embed.url)}
-        disabled={openingId !== null || !desktop}
+        onclick={() => void openEmbed(embed)}
+        disabled={openingId !== null || !backend}
         aria-label={`Open source link from ${embed.extensionName} in your browser`}
-        title={!desktop
-          ? "Opening a source link is not implemented on the self-hosted server yet."
+        title={!backend
+          ? "Opening a source link needs the desktop app or the self-hosted server."
           : "Open the source link in your browser. It never plays inside Marquee."}
       >
         <Icon name="external" size={14} />

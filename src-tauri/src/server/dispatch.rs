@@ -38,6 +38,7 @@ use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
 
 use super::browser_check as browser_check_dispatch;
+use super::external_open;
 use super::media;
 use super::stremio as stremio_dispatch;
 
@@ -169,6 +170,11 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "stremio_addon_progress_set" => {
             to_value(stremio_dispatch::stremio_addon_progress_set(state, scope, &args).await?)
         }
+        "extension_open" => to_value(external_open::extension_open(state, scope, &args).await?),
+        "player_source_open" => {
+            to_value(external_open::player_source_open(state, scope, &args).await?)
+        }
+        "offer_open" => to_value(external_open::offer_open(state, scope, &args).await?),
         _ => Err(AppError::not_implemented()),
     }
 }
