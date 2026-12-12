@@ -37,6 +37,7 @@ use crate::security::keyring::{
 use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
 
+use super::browser_check as browser_check_dispatch;
 use super::media;
 use super::stremio as stremio_dispatch;
 
@@ -107,6 +108,18 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
             to_value(extension_progress_set(state, scope, &args).await?)
         }
         "aether_pack_import" => to_value(aether_pack_import(state, scope, &args).await?),
+        "browser_check_probe" => {
+            to_value(browser_check_dispatch::browser_check_probe(state, scope, &args).await?)
+        }
+        "browser_check_open" => {
+            to_value(browser_check_dispatch::browser_check_open(state, scope, &args).await?)
+        }
+        "browser_check_poll" => {
+            to_value(browser_check_dispatch::browser_check_poll(state, scope, &args).await?)
+        }
+        "browser_check_cancel" => {
+            to_value(browser_check_dispatch::browser_check_cancel(state, scope, &args).await?)
+        }
         "media_server_list" => to_value(media::media_server_list(state, scope, &args).await?),
         "media_server_add" => to_value(media::media_server_add(state, scope, &args).await?),
         "jellyfin_quick_connect_start" => {

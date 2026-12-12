@@ -41,12 +41,19 @@ const PLAYLIST_PEEK_BYTES: usize = 64;
 /// Some hosts reject the proxy's own Marquee user agent with a 403.
 pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-/// A challenge cookie is a bearer credential for one host, so the store that
-/// keeps it in memory is small and short lived. It exists only while Marquee
-/// runs: never SQLite, a file, a log line or the page.
+/// A challenge cookie is a bearer credential for one tenant and host, so the
+/// store that keeps it in memory is small and short lived. It exists only
+/// while Marquee runs: never SQLite, a file, a log line or the page. The host
+/// bound applies per tenant, so one tenant cannot evict another's cookies.
 const MAX_CHALLENGE_HOSTS: usize = 8;
 const MAX_CHALLENGE_COOKIE_BYTES: usize = 4096;
 const CHALLENGE_COOKIE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// The tenant key for proxy entries that have no owner. Ownerless entries
+/// are probe entries inside Rust only: the web route never serves them, and
+/// no request subject resolves to tenant 0, so their cookies can never be
+/// read by a tenant request.
+pub(crate) const OWNERLESS_TENANT_ID: i64 = 0;
 
 /// One host's cookie header in memory, with the moment it was stored.
 struct MemoryCookie {
@@ -56,11 +63,13 @@ struct MemoryCookie {
 
 /// Bounded in-memory store for cookies a solved browser check produced.
 ///
-/// Entries are keyed by the exact lowercase host. A lookup only answers for an
-/// https URL on that host, so a cookie for one origin is never sent to another.
-/// The Debug output names the entry count and never a value.
+/// Entries are keyed by (tenant, exact lowercase host). A lookup only answers
+/// for the same tenant and an https URL on that host, so one tenant can never
+/// read or use another tenant's clearance and a cookie for one origin is
+/// never sent to another. The Debug output names the entry count and never a
+/// value.
 pub struct ChallengeCookieStore {
-    cookies: std::sync::Mutex<HashMap<String, MemoryCookie>>,
+    cookies: std::sync::Mutex<HashMap<(i64, String), MemoryCookie>>,
 }
 
 impl ChallengeCookieStore {
@@ -70,10 +79,14 @@ impl ChallengeCookieStore {
         }
     }
 
-    /// Store one `Cookie` header value for a host. Rejects an empty host, a
-    /// host with anything but DNS characters, a header with control bytes and
-    /// anything past the size bound. Returns false when nothing was stored.
-    pub fn insert(&self, host: &str, header: String) -> bool {
+    /// Store one `Cookie` header value for one tenant and host. Rejects a
+    /// negative tenant, an empty host, a host with anything but DNS
+    /// characters, a header with control bytes and anything past the size
+    /// bound. Returns false when nothing was stored.
+    pub fn insert_for_tenant(&self, tenant_id: i64, host: &str, header: String) -> bool {
+        if tenant_id < 0 {
+            return false;
+        }
         let Some(host) = normalize_cookie_host(host) else {
             return false;
         };
@@ -87,18 +100,25 @@ impl ChallengeCookieStore {
             return false;
         };
         guard.retain(|_, cookie| cookie.stored_at.elapsed() < CHALLENGE_COOKIE_TTL);
-        if !guard.contains_key(&host) && guard.len() >= MAX_CHALLENGE_HOSTS {
-            // Evict the oldest host so a long session cannot grow the store.
+        let key = (tenant_id, host);
+        let tenant_hosts = guard
+            .keys()
+            .filter(|(tenant, _)| *tenant == tenant_id)
+            .count();
+        if !guard.contains_key(&key) && tenant_hosts >= MAX_CHALLENGE_HOSTS {
+            // Evict this tenant's oldest host so a long session cannot grow
+            // the store and one tenant cannot evict another tenant's cookie.
             if let Some(oldest) = guard
                 .iter()
+                .filter(|((tenant, _), _)| *tenant == tenant_id)
                 .min_by_key(|(_, cookie)| cookie.stored_at)
-                .map(|(host, _)| host.clone())
+                .map(|(key, _)| key.clone())
             {
                 guard.remove(&oldest);
             }
         }
         guard.insert(
-            host,
+            key,
             MemoryCookie {
                 header,
                 stored_at: Instant::now(),
@@ -107,31 +127,36 @@ impl ChallengeCookieStore {
         true
     }
 
-    /// The cookie header for this exact host, if one is stored and fresh.
-    pub fn for_url(&self, url: &Url) -> Option<String> {
-        if !cookie_scheme_allowed(url) {
+    /// The cookie header for this tenant and exact host, if one is stored
+    /// and fresh.
+    pub fn cookie_for_tenant_url(&self, tenant_id: i64, url: &Url) -> Option<String> {
+        if tenant_id < 0 || !cookie_scheme_allowed(url) {
             return None;
         }
         let host = normalize_cookie_host(url.host_str()?)?;
+        let key = (tenant_id, host);
         let Ok(mut guard) = self.cookies.lock() else {
             return None;
         };
         let expired = guard
-            .get(&host)
+            .get(&key)
             .is_some_and(|cookie| cookie.stored_at.elapsed() >= CHALLENGE_COOKIE_TTL);
         if expired {
-            guard.remove(&host);
+            guard.remove(&key);
             return None;
         }
-        guard.get(&host).map(|cookie| cookie.header.clone())
+        guard.get(&key).map(|cookie| cookie.header.clone())
     }
 
-    pub fn clear_host(&self, host: &str) {
+    pub fn clear_host_for_tenant(&self, tenant_id: i64, host: &str) {
+        if tenant_id < 0 {
+            return;
+        }
         let Some(host) = normalize_cookie_host(host) else {
             return;
         };
         if let Ok(mut guard) = self.cookies.lock() {
-            guard.remove(&host);
+            guard.remove(&(tenant_id, host));
         }
     }
 
@@ -236,6 +261,25 @@ impl fmt::Debug for ChallengeRecord {
             .field("has_path", &self.path.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// The result of asking one owned entry upstream through the same-origin
+/// route. `record` is the challenge the forwarding core saw; `confirmed`
+/// says the bounded body also carried the challenge options, which a plain
+/// 403 in front of a Cloudflare fronted app does not.
+pub struct ChallengeProbe {
+    pub record: ChallengeRecord,
+    pub confirmed: bool,
+}
+
+/// A real Cloudflare browser challenge embeds its options in the challenge
+/// page. The challenge platform script and `__CF$cv$params` also appear on
+/// ordinary pages, so they are not enough on their own.
+fn challenge_body_marker(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    text.contains("cf_chl_opt")
+        || text.contains("cf_chl_enter")
+        || text.contains("cf-browser-verification")
 }
 
 /// A Cloudflare style browser challenge, not a codec error and not an
@@ -473,7 +517,8 @@ impl PstreamProxy {
         proxy
     }
 
-    /// The host scoped in-memory cookie store, shared with the browser check.
+    /// The tenant and host scoped in-memory cookie store, shared with the
+    /// browser check. A lookup always names its tenant.
     pub fn cookies(&self) -> Arc<ChallengeCookieStore> {
         Arc::clone(&self.cookies)
     }
@@ -495,6 +540,93 @@ impl PstreamProxy {
             drop(response);
         }
         self.challenges.lock().await.remove(id)
+    }
+
+    /// The 16 hex entry id inside a same-origin plan URL
+    /// (`/extension-stream/{id}`). A direct upstream URL, a native session
+    /// URL and anything carrying a query, fragment or credentials has no
+    /// entry id here, so those rows stay honestly outside the browser check.
+    pub fn entry_id_from_same_origin_plan_url(raw: &str) -> Option<String> {
+        let path: String = if raw.trim().starts_with('/') {
+            raw.trim().to_string()
+        } else {
+            let url = Url::parse(raw.trim()).ok()?;
+            if url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.port().is_some()
+            {
+                return None;
+            }
+            url.path().to_string()
+        };
+        if path.contains(['?', '#', '\\']) {
+            return None;
+        }
+        let rest = path.strip_prefix(&format!("{SAME_ORIGIN_STREAM_PREFIX}/"))?;
+        if valid_entry_id(rest) {
+            Some(rest.to_ascii_lowercase())
+        } else {
+            None
+        }
+    }
+
+    /// Ask one owned entry upstream through the same-origin route, inside
+    /// Rust, and report the challenge the forwarding core recorded. No
+    /// loopback listener is started: the request is built in memory and the
+    /// tenant owner check inside `serve_same_origin` still applies. The
+    /// body is read only for a challenge status, bounded, and only the
+    /// marker verdict leaves this function.
+    pub async fn probe_challenge_same_origin(
+        &self,
+        tenant_id: i64,
+        id: &str,
+        timeout: Duration,
+    ) -> Option<ChallengeProbe> {
+        const BODY_LIMIT: usize = 512 * 1024;
+        self.challenges.lock().await.remove(id);
+        let request = internal_stream_request(id);
+        let outcome = tokio::time::timeout(timeout, async {
+            let response = self.serve_same_origin(tenant_id, id, request).await;
+            let status = response.status().as_u16();
+            let record = self.challenges.lock().await.remove(id);
+            let record = record?;
+            let confirmed = if matches!(status, 403 | 429 | 503) {
+                match axum::body::to_bytes(response.into_body(), BODY_LIMIT).await {
+                    Ok(bytes) => challenge_body_marker(bytes.as_ref()),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            Some(ChallengeProbe { record, confirmed })
+        })
+        .await;
+        outcome.ok().flatten()
+    }
+
+    /// Re-ask one owned entry upstream through the same-origin route with
+    /// whatever cookie the tenant store holds for its host. True only when
+    /// the upstream answers successfully and the forwarding core recorded
+    /// no challenge: a proxy failure, a same-origin refusal or a still
+    /// challenged answer never counts as verified.
+    pub async fn verify_same_origin_not_challenged(
+        &self,
+        tenant_id: i64,
+        id: &str,
+        timeout: Duration,
+    ) -> bool {
+        self.challenges.lock().await.remove(id);
+        let request = internal_stream_request(id);
+        let outcome =
+            tokio::time::timeout(timeout, self.serve_same_origin(tenant_id, id, request)).await;
+        let Ok(response) = outcome else {
+            return false;
+        };
+        let success = response.status().is_success();
+        drop(response);
+        success && self.challenges.lock().await.remove(id).is_none()
     }
 
     /// The 16 hex entry id inside one of this proxy's own loopback URLs.
@@ -723,12 +855,14 @@ impl PstreamProxy {
 
     async fn peek_fetch(&self, target: PeekTarget<'_>, kind: ProbeKind) -> PlaybackFormatHint {
         let declared = stream_kind(kind);
-        let (fetch_url, direct, stored) = match target {
+        let (fetch_url, direct, stored, cookie) = match target {
             PeekTarget::Direct(url) => {
                 if public_https_url(url.as_str()).is_none() {
                     return PlaybackFormatHint::default();
                 }
-                (url.to_string(), true, Vec::new())
+                // A direct row never consults the cookie store: the browser
+                // fetches it itself, so a server-side cookie could not help.
+                (url.to_string(), true, Vec::new(), None)
             }
             PeekTarget::Proxy(id) => {
                 if !valid_entry_id(id) {
@@ -741,10 +875,18 @@ impl PstreamProxy {
                 let Some(entry) = entry else {
                     return PlaybackFormatHint::default();
                 };
-                // Read the entry's own origin with its stored headers. This
-                // needs no loopback listener, so the same peek works on the
-                // server where only the authenticated same-origin route exists.
-                (entry.url.to_string(), false, entry.headers)
+                // Read the entry's own origin with its stored headers and
+                // the owning tenant's cookie for this host, if one is held.
+                // This needs no loopback listener, so the same peek works on
+                // the server where only the authenticated same-origin route
+                // exists.
+                let tenant_id = entry
+                    .owner
+                    .as_ref()
+                    .map(|owner| owner.tenant_id)
+                    .unwrap_or(OWNERLESS_TENANT_ID);
+                let cookie = self.cookies.cookie_for_tenant_url(tenant_id, &entry.url);
+                (entry.url.to_string(), false, entry.headers, cookie)
             }
         };
         let request = |range: bool| {
@@ -754,6 +896,9 @@ impl PstreamProxy {
                 .header(ACCEPT_ENCODING, "identity");
             if direct {
                 request = request.header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT);
+            }
+            if let Some(cookie) = &cookie {
+                request = request.header(reqwest::header::COOKIE, cookie);
             }
             for (name, value) in &stored {
                 request = request.header(name.as_str(), value.as_str());
@@ -952,6 +1097,21 @@ async fn handle_pstream(State(state): State<Arc<ProxyState>>, request: Request) 
     forward_entry(state, id, entry, request).await
 }
 
+/// One in-memory GET for an internal same-origin forward. It carries no
+/// token query and no caller headers: `forward_entry` reads only the Range
+/// below, and the entry's stored headers and tenant cookie are attached on
+/// the upstream hop inside Rust.
+fn internal_stream_request(id: &str) -> Request {
+    Request::builder()
+        .method(Method::GET)
+        .uri(same_origin_stream_path(id))
+        .header(ACCEPT, "*/*")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(RANGE, "bytes=0-0")
+        .body(Body::empty())
+        .expect("internal stream request")
+}
+
 fn valid_entry_id(id: &str) -> bool {
     id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -982,6 +1142,13 @@ async fn forward_entry(
         Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "The proxy is busy."),
     };
     let head = *request.method() == Method::HEAD;
+    // The cookie lookup names the tenant that owns this entry. An ownerless
+    // probe entry reads only the internal ownerless key, never a tenant's.
+    let tenant_id = entry
+        .owner
+        .as_ref()
+        .map(|owner| owner.tenant_id)
+        .unwrap_or(OWNERLESS_TENANT_ID);
     let is_playlist_hint = entry.url.path().to_ascii_lowercase().ends_with(".m3u8");
     let mut upstream = entry.url.clone();
     for _ in 0..=MAX_REDIRECTS {
@@ -995,6 +1162,7 @@ async fn forward_entry(
                 head,
                 is_playlist: is_playlist_hint,
                 cookies: &state.cookies,
+                tenant_id,
             },
         )
         .await
@@ -1211,6 +1379,8 @@ struct UpstreamRequest<'a> {
     head: bool,
     is_playlist: bool,
     cookies: &'a ChallengeCookieStore,
+    /// The tenant whose cookie, if any, may ride on this hop.
+    tenant_id: i64,
 }
 
 async fn send_upstream(
@@ -1225,6 +1395,7 @@ async fn send_upstream(
         head,
         is_playlist,
         cookies,
+        tenant_id,
     } = parts;
     let method = if head {
         reqwest::Method::HEAD
@@ -1234,9 +1405,10 @@ async fn send_upstream(
     let mut request = client
         .request(method, url.clone())
         .header(ACCEPT_ENCODING, "identity");
-    // Host scoped: a cookie stored for one origin is never attached to a
-    // redirect hop on another one.
-    if let Some(cookie) = cookies.for_url(url) {
+    // Tenant and host scoped: a cookie stored for one tenant is never
+    // attached to another tenant's request, and a cookie for one origin is
+    // never attached to a redirect hop on another one.
+    if let Some(cookie) = cookies.cookie_for_tenant_url(tenant_id, url) {
         request = request.header(reqwest::header::COOKIE, cookie);
     }
     for (name, value) in headers {
@@ -2523,19 +2695,26 @@ mod tests {
     }
 
     #[test]
-    fn challenge_cookie_store_is_host_scoped_and_redacted() {
+    fn challenge_cookie_store_is_host_and_tenant_scoped_and_redacted() {
         let store = ChallengeCookieStore::new();
         let secret = "cf_clearance=fake-clearance-value";
-        assert!(store.insert("second.example", secret.to_string()));
+        assert!(store.insert_for_tenant(2, "second.example", secret.to_string()));
         let second = Url::parse("https://second.example/bulk").expect("second");
         let first = Url::parse("https://first.example/file.mp4").expect("first");
-        assert_eq!(store.for_url(&second).as_deref(), Some(secret));
+        assert_eq!(
+            store.cookie_for_tenant_url(2, &second).as_deref(),
+            Some(secret)
+        );
         assert!(
-            store.for_url(&first).is_none(),
+            store.cookie_for_tenant_url(3, &second).is_none(),
+            "a cookie for one tenant reached another tenant"
+        );
+        assert!(
+            store.cookie_for_tenant_url(2, &first).is_none(),
             "a cookie for one host reached another"
         );
         assert!(store
-            .for_url(&Url::parse("http://second.example/").expect("plain"))
+            .cookie_for_tenant_url(2, &Url::parse("http://second.example/").expect("plain"))
             .is_none());
         let debug = format!("{store:?}");
         assert!(
@@ -2543,18 +2722,38 @@ mod tests {
             "Debug leaked the cookie: {debug}"
         );
         assert!(debug.contains("ChallengeCookieStore"));
-        assert!(!store.insert("second.example", "bad\r\nheader".to_string()));
-        assert!(!store.insert("", "a=b".to_string()));
-        assert!(!store.insert("second.example", "x".repeat(MAX_CHALLENGE_COOKIE_BYTES + 1)));
+        assert!(!store.insert_for_tenant(2, "second.example", "bad\r\nheader".to_string()));
+        assert!(!store.insert_for_tenant(2, "", "a=b".to_string()));
+        assert!(!store.insert_for_tenant(-1, "second.example", "a=b".to_string()));
+        assert!(!store.insert_for_tenant(
+            2,
+            "second.example",
+            "x".repeat(MAX_CHALLENGE_COOKIE_BYTES + 1)
+        ));
+        store.clear_host_for_tenant(3, "second.example");
+        assert_eq!(
+            store.cookie_for_tenant_url(2, &second).as_deref(),
+            Some(secret),
+            "clearing another tenant's host must not clear this tenant's cookie"
+        );
+        store.clear_host_for_tenant(2, "second.example");
+        assert!(store.cookie_for_tenant_url(2, &second).is_none());
     }
 
     #[test]
-    fn challenge_cookie_store_is_bounded() {
+    fn challenge_cookie_store_is_bounded_per_tenant() {
         let store = ChallengeCookieStore::new();
         for index in 0..(MAX_CHALLENGE_HOSTS + 4) {
-            assert!(store.insert(&format!("h{index}.example"), format!("c={index}")));
+            assert!(store.insert_for_tenant(2, &format!("h{index}.example"), format!("c={index}")));
         }
         assert_eq!(store.len(), MAX_CHALLENGE_HOSTS);
+        // Another tenant gets its own bound and does not evict the first.
+        for index in 0..MAX_CHALLENGE_HOSTS {
+            assert!(store.insert_for_tenant(3, &format!("h{index}.example"), format!("d={index}")));
+        }
+        assert_eq!(store.len(), MAX_CHALLENGE_HOSTS * 2);
+        let kept = Url::parse("https://h11.example/").expect("kept");
+        assert!(store.cookie_for_tenant_url(2, &kept).is_some());
         store.clear_all();
         assert_eq!(store.len(), 0);
     }
@@ -2573,11 +2772,11 @@ mod tests {
             .expect("client");
         let store = ChallengeCookieStore::new();
         let secret = "cf_clearance=fake-clearance-value";
-        assert!(store.insert("localhost", secret.to_string()));
+        assert!(store.insert_for_tenant(7, "localhost", secret.to_string()));
         let first = Url::parse(&format!("http://127.0.0.1:{port}/film.mp4")).expect("first");
         let second = Url::parse(&format!("http://localhost:{port}/film.mp4")).expect("second");
         let headers = HeaderMap::new();
-        for url in [&first, &second] {
+        for (url, tenant_id) in [(&first, 7), (&second, 7), (&second, 8)] {
             let response = send_upstream(
                 &client,
                 url,
@@ -2588,6 +2787,7 @@ mod tests {
                     head: true,
                     is_playlist: false,
                     cookies: &store,
+                    tenant_id,
                 },
             )
             .await
@@ -2595,7 +2795,7 @@ mod tests {
             drop(response);
         }
         let requests = mock.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert!(
             !requests[0].headers.contains_key("cookie"),
             "the first host received the second host's cookie"
@@ -2603,6 +2803,10 @@ mod tests {
         assert_eq!(
             requests[1].headers.get("cookie").map(String::as_str),
             Some(secret)
+        );
+        assert!(
+            !requests[2].headers.contains_key("cookie"),
+            "another tenant received the first tenant's cookie"
         );
     }
 
@@ -2634,6 +2838,7 @@ mod tests {
                 head: true,
                 is_playlist: false,
                 cookies: &store,
+                tenant_id: OWNERLESS_TENANT_ID,
             },
         )
         .await
@@ -2671,6 +2876,7 @@ mod tests {
                 head: true,
                 is_playlist: false,
                 cookies: &store,
+                tenant_id: OWNERLESS_TENANT_ID,
             },
         )
         .await
@@ -2817,6 +3023,181 @@ mod tests {
             .probe_challenge(&id, Duration::from_secs(5))
             .await
             .is_none());
+    }
+
+    #[test]
+    fn same_origin_plan_urls_yield_only_their_entry_id() {
+        assert_eq!(
+            PstreamProxy::entry_id_from_same_origin_plan_url("/extension-stream/0123456789abcdef")
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            PstreamProxy::entry_id_from_same_origin_plan_url("/extension-stream/0123456789ABCDEF")
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+        for raw in [
+            "https://media.example.com/master.m3u8",
+            "/native/0123456789abcdef/master.m3u8",
+            "/extension-stream/0123456789abcdef?token=secret",
+            "/extension-stream/0123456789abcdef#fragment",
+            "/extension-stream/short",
+            "/extension-stream/0123456789abcdef/extra",
+            "",
+        ] {
+            assert!(
+                PstreamProxy::entry_id_from_same_origin_plan_url(raw).is_none(),
+                "{raw}"
+            );
+        }
+    }
+
+    fn challenge_mock() -> crate::jellyfin::mock::MockJellyfin {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+        MockJellyfin::start(|request| {
+            let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+            if cookie.contains("cf_clearance=good-clearance") {
+                Reply::bytes(200, "video/mp4", vec![1, 2, 3])
+            } else {
+                Reply::bytes_with_headers(
+                    403,
+                    "text/html",
+                    b"<html><script>window._cf_chl_opt={cvId:'x'};</script></html>".to_vec(),
+                    vec![
+                        ("cf-mitigated".to_string(), "challenge".to_string()),
+                        ("Server".to_string(), "cloudflare".to_string()),
+                    ],
+                )
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn same_origin_probe_confirms_a_real_challenge_without_a_listener() {
+        let mock = challenge_mock();
+        let proxy = PstreamProxy::without_loopback_listener();
+        let id = proxy
+            .register_owned(
+                ProxyOwner {
+                    tenant_id: 2,
+                    extension_id: "test.pack".to_string(),
+                },
+                mock.base_url()
+                    .join("bulk/challenge")
+                    .expect("challenged url"),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("entry");
+        assert!(
+            proxy.proxy_url_for(&id).await.is_err(),
+            "the probe must not start a loopback listener"
+        );
+        let probe = proxy
+            .probe_challenge_same_origin(2, &id, Duration::from_secs(5))
+            .await
+            .expect("challenge probe");
+        assert!(probe.confirmed);
+        assert_eq!(probe.record.host(), "127.0.0.1");
+        assert_eq!(probe.record.status(), 403);
+        assert_eq!(probe.record.path(), Some("/bulk/challenge"));
+        // Another tenant cannot probe this entry at all.
+        assert!(proxy
+            .probe_challenge_same_origin(3, &id, Duration::from_secs(5))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn same_origin_probe_leaves_a_plain_403_unconfirmed() {
+        use crate::jellyfin::mock::{MockJellyfin, Reply};
+        let plain = MockJellyfin::start(|_| Reply::bytes(403, "text/plain", b"no".to_vec()));
+        let proxy = PstreamProxy::without_loopback_listener();
+        let plain_id = proxy
+            .register_owned(
+                ProxyOwner {
+                    tenant_id: 2,
+                    extension_id: "test.pack".to_string(),
+                },
+                plain.base_url().clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("entry");
+        assert!(proxy
+            .probe_challenge_same_origin(2, &plain_id, Duration::from_secs(5))
+            .await
+            .is_none());
+
+        // A challenge-shaped status whose body has no challenge options is
+        // recorded but not confirmed, so no check is offered for it.
+        let unmarked = MockJellyfin::start(|_| {
+            Reply::bytes_with_headers(
+                403,
+                "text/html",
+                b"<html><body>blocked</body></html>".to_vec(),
+                vec![("cf-mitigated".to_string(), "challenge".to_string())],
+            )
+        });
+        let unmarked_id = proxy
+            .register_owned(
+                ProxyOwner {
+                    tenant_id: 2,
+                    extension_id: "test.pack".to_string(),
+                },
+                unmarked.base_url().clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("entry");
+        let probe = proxy
+            .probe_challenge_same_origin(2, &unmarked_id, Duration::from_secs(5))
+            .await
+            .expect("recorded challenge");
+        assert!(!probe.confirmed);
+    }
+
+    #[tokio::test]
+    async fn same_origin_verify_succeeds_only_for_the_cookie_holding_tenant() {
+        let mock = challenge_mock();
+        let proxy = PstreamProxy::without_loopback_listener();
+        let id = proxy
+            .register_owned(
+                ProxyOwner {
+                    tenant_id: 2,
+                    extension_id: "test.pack".to_string(),
+                },
+                mock.base_url()
+                    .join("bulk/challenge")
+                    .expect("challenged url"),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("entry");
+        assert!(
+            !proxy
+                .verify_same_origin_not_challenged(2, &id, Duration::from_secs(5))
+                .await,
+            "a challenged answer must not verify"
+        );
+        assert!(proxy.cookies().insert_for_tenant(
+            2,
+            "127.0.0.1",
+            "cf_clearance=good-clearance".to_string()
+        ));
+        assert!(
+            proxy
+                .verify_same_origin_not_challenged(2, &id, Duration::from_secs(5))
+                .await,
+            "the holding tenant verifies once the upstream answers"
+        );
+        assert!(
+            !proxy
+                .verify_same_origin_not_challenged(3, &id, Duration::from_secs(5))
+                .await,
+            "another tenant has no cookie and no entry access"
+        );
     }
 
     #[test]

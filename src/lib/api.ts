@@ -1075,13 +1075,16 @@ export interface BrowserCheckProbe {
 }
 
 /**
- * The poll answer. `streamUrl` is the same loopback URL the check probed,
- * never the signed upstream URL.
+ * The poll answer. `streamUrl` is the same URL the check probed (a loopback
+ * URL on desktop, the same-origin entry URL on the web), never the signed
+ * upstream URL. `pageUrl` is set only by open on the web: the challenged
+ * page the person opens in their own browser.
  */
 export interface BrowserCheckStatus {
   state: BrowserCheckState;
   streamUrl?: string;
   kind?: "mp4" | "hls";
+  pageUrl?: string;
 }
 
 /**
@@ -2739,27 +2742,38 @@ export async function browserCheckProbe(
   });
 }
 
-/** Open the source page's own path on the check host in an InPrivate popup. */
+/**
+ * Open the check. On desktop this opens the source page's own path on the
+ * check host in an InPrivate popup. On the web it returns `pageUrl`, the
+ * same page computed server side, for the person to open themselves.
+ */
 export async function browserCheckOpen(
   handle: string,
 ): Promise<BrowserCheckStatus> {
   if (!hasBackend()) {
     if (previewChallengeMode() === "openFail") return { state: "failed" };
     previewChallengeOpenedAt = Date.now();
-    return { state: "waiting" };
+    return { state: "waiting", pageUrl: "https://example.com/" };
   }
   return call<BrowserCheckStatus>("browser_check_open", { handle });
 }
 
-/** Poll once. A solved check returns the loopback stream to retry. */
+/**
+ * Poll once. On desktop a solved check returns the loopback stream to
+ * retry. On the web, pass the one scoped `cf_clearance` cookie the person
+ * copied from their own browser: the server verifies it against the
+ * source through the same-origin entry and only then reports solved. The
+ * cookie crosses only this one call and is never part of a response.
+ */
 export async function browserCheckPoll(
   handle: string,
+  cookie?: string,
 ): Promise<BrowserCheckStatus> {
   if (!hasBackend()) {
     const mode = previewChallengeMode() ?? "success";
     const elapsed = Date.now() - previewChallengeOpenedAt;
     if (mode === "timeout" && elapsed >= 8000) return { state: "timedOut" };
-    if (mode === "success" && elapsed >= 4000) {
+    if (mode === "success" && (elapsed >= 4000 || (cookie?.trim() ?? "") !== "")) {
       previewChallengeDone = true;
       return {
         state: "solved",
@@ -2769,7 +2783,12 @@ export async function browserCheckPoll(
     }
     return { state: "waiting" };
   }
-  return call<BrowserCheckStatus>("browser_check_poll", { handle });
+  return call<BrowserCheckStatus>(
+    "browser_check_poll",
+    cookie?.trim()
+      ? { handle, cookie: cookie.trim() }
+      : { handle },
+  );
 }
 
 /** Cancel a check: the popup closes and the host's memory cookie clears. */

@@ -22,6 +22,7 @@ pub struct AppState {
     pub stremio: StremioService,
     pub proxy: ProxyManager,
     pub pstream_proxy: Arc<PstreamProxy>,
+    pub browser_check: Arc<crate::server::browser_check::BrowserCheckFlow>,
     pub images: ImageCache,
     pub native: NativePlayback,
     pub version: &'static str,
@@ -65,6 +66,7 @@ impl AppState {
             // closed until a same-origin route replaces it.
             proxy: ProxyManager::same_origin(),
             pstream_proxy: Arc::new(PstreamProxy::without_loopback_listener()),
+            browser_check: Arc::new(crate::server::browser_check::BrowserCheckFlow::new()),
             images,
             native: NativePlayback::from_env(),
             version,

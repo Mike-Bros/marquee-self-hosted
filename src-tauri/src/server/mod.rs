@@ -1,3 +1,4 @@
+pub mod browser_check;
 pub mod config;
 pub mod console;
 pub mod dispatch;
@@ -2137,10 +2138,6 @@ mod tests {
         let server = build_test_server("extension-501");
         for command in [
             "extension_open",
-            "browser_check_probe",
-            "browser_check_open",
-            "browser_check_poll",
-            "browser_check_cancel",
             "fork_registry_preview",
             "fork_registry_import",
             "cloudstream_preview",
@@ -2159,6 +2156,494 @@ mod tests {
             );
             assert_eq!(value["code"], serde_json::json!("NOT_IMPLEMENTED"));
         }
+    }
+
+    fn browser_check_command(command: &str, args: &str) -> String {
+        format!(r#"{{"command":"{command}","args":{args}}}"#)
+    }
+
+    /// A mock upstream behind a challenge page. It answers the stream only
+    /// when the request carries the one good clearance cookie value.
+    fn challenge_upstream() -> crate::jellyfin::mock::MockJellyfin {
+        crate::jellyfin::mock::MockJellyfin::start(|request| {
+            let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+            if cookie.contains("GOOD_COOKIE_SENTINEL") {
+                crate::jellyfin::mock::Reply::bytes(200, "video/mp4", vec![1, 2, 3])
+            } else {
+                crate::jellyfin::mock::Reply::bytes_with_headers(
+                    403,
+                    "text/html",
+                    b"<html><script>window._cf_chl_opt={cvId:'x'};</script></html>".to_vec(),
+                    vec![
+                        ("cf-mitigated".to_string(), "challenge".to_string()),
+                        ("Server".to_string(), "cloudflare".to_string()),
+                    ],
+                )
+            }
+        })
+    }
+
+    /// Register one owned entry and one tenant-bound check handle for it,
+    /// the state a confirmed probe leaves behind.
+    fn seed_browser_check(
+        server: &TestServer,
+        tenant_id: i64,
+        upstream_url: &reqwest::Url,
+    ) -> (String, String) {
+        let entry = server
+            .app
+            .pstream_proxy
+            .register_owned(
+                crate::ext::pstream_proxy::ProxyOwner {
+                    tenant_id,
+                    extension_id: "test.pack.browser-check".to_string(),
+                },
+                upstream_url.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("entry");
+        let handle = server
+            .app
+            .browser_check
+            .register(
+                tenant_id,
+                upstream_url.host_str().expect("mock host"),
+                &entry,
+                Some(upstream_url.path()),
+                "",
+                "mp4",
+            )
+            .expect("check handle");
+        (entry, handle)
+    }
+
+    #[tokio::test]
+    async fn browser_check_commands_refuse_a_missing_or_reserved_subject() {
+        let server = build_test_server("browser-check-subject");
+        let payloads = [
+            browser_check_command(
+                "browser_check_probe",
+                r#"{"input":{"extensionId":"app.marquee.aether-plan-test","tmdbId":550,"type":"movie","streamIndex":0}}"#,
+            ),
+            browser_check_command(
+                "browser_check_open",
+                r#"{"handle":"0123456789abcdef0123456789abcdef"}"#,
+            ),
+            browser_check_command(
+                "browser_check_poll",
+                r#"{"handle":"0123456789abcdef0123456789abcdef","cookie":"cf_clearance=GOOD_COOKIE_SENTINEL"}"#,
+            ),
+            browser_check_command(
+                "browser_check_cancel",
+                r#"{"handle":"0123456789abcdef0123456789abcdef"}"#,
+            ),
+        ];
+        for payload in &payloads {
+            let request = HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/invoke")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(TestBody::from(payload.clone()))
+                .expect("request");
+            let response = server
+                .router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "a browser check without front proxy proof must be refused: {payload}"
+            );
+            for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+                let (status, value) = invoke_json(&server, subject, payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused: {value}"
+                );
+                assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+                assert!(
+                    !value.to_string().contains("GOOD_COOKIE_SENTINEL"),
+                    "a refused answer must not echo a cookie: {value}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_check_open_poll_and_cancel_are_tenant_bound_strict_and_verified() {
+        let upstream = challenge_upstream();
+        let upstream_url = upstream
+            .base_url()
+            .join("bulk/challenge")
+            .expect("upstream url");
+        let server = build_test_server("browser-check-flow");
+        let alice = claim_tenant(&server, "alice");
+        let _bob = claim_tenant(&server, "bob");
+        let (entry, handle) = seed_browser_check(&server, alice, &upstream_url);
+        let cookies = server.app.pstream_proxy.cookies();
+
+        // Another tenant gets the ordinary not found answer for every verb,
+        // and a submitted cookie is never stored for them.
+        for payload in [
+            browser_check_command("browser_check_open", &format!(r#"{{"handle":"{handle}"}}"#)),
+            browser_check_command("browser_check_poll", &format!(r#"{{"handle":"{handle}"}}"#)),
+            browser_check_command(
+                "browser_check_poll",
+                &format!(r#"{{"handle":"{handle}","cookie":"cf_clearance=GOOD_COOKIE_SENTINEL"}}"#),
+            ),
+            browser_check_command(
+                "browser_check_cancel",
+                &format!(r#"{{"handle":"{handle}"}}"#),
+            ),
+        ] {
+            let (status, value) = invoke_json(&server, "bob", &payload).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{payload}: {value}");
+            assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+            assert!(
+                !value.to_string().contains("GOOD_COOKIE_SENTINEL"),
+                "a cross-tenant answer must not echo a cookie: {value}"
+            );
+        }
+        assert!(
+            cookies
+                .cookie_for_tenant_url(alice, &upstream_url)
+                .is_none(),
+            "a cross-tenant submission must store nothing"
+        );
+
+        // Smuggled fields and empty args are refused before anything runs.
+        for payload in [
+            browser_check_command(
+                "browser_check_open",
+                &format!(r#"{{"handle":"{handle}","tenantId":2}}"#),
+            ),
+            browser_check_command(
+                "browser_check_poll",
+                &format!(
+                    r#"{{"handle":"{handle}","host":"evil.example","cookie":"cf_clearance=GOOD_COOKIE_SENTINEL"}}"#
+                ),
+            ),
+            browser_check_command(
+                "browser_check_cancel",
+                &format!(r#"{{"handle":"{handle}","url":"https://evil.example/"}}"#),
+            ),
+            browser_check_command("browser_check_open", "{}"),
+            browser_check_command("browser_check_poll", "{}"),
+            browser_check_command("browser_check_cancel", "{}"),
+            browser_check_command(
+                "browser_check_probe",
+                r#"{"input":{"extensionId":"app.marquee.aether-plan-test","tmdbId":550,"type":"movie","streamIndex":0},"url":"https://evil.example/"}"#,
+            ),
+        ] {
+            let (status, value) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+            assert!(
+                !value.to_string().contains("GOOD_COOKIE_SENTINEL"),
+                "a refused payload must not echo a cookie: {value}"
+            );
+        }
+
+        // Open hands out only the server-computed challenged page.
+        let (status, open) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command("browser_check_open", &format!(r#"{{"handle":"{handle}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {open}");
+        assert_eq!(open["state"], serde_json::json!("waiting"));
+        let page_url = open["pageUrl"].as_str().expect("page url");
+        assert!(
+            !page_url.contains('?'),
+            "page url carries a query: {page_url}"
+        );
+        assert!(
+            !page_url.contains('#'),
+            "page url carries a fragment: {page_url}"
+        );
+        assert!(
+            !page_url.contains('@'),
+            "page url carries credentials: {page_url}"
+        );
+        assert!(open.get("streamUrl").is_none());
+
+        // A wrong cookie is verified upstream, fails, and is not kept.
+        let (status, waiting) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_poll",
+                &format!(
+                    r#"{{"handle":"{handle}","cookie":"cf_clearance=WRONG_COOKIE_SENTINEL"}}"#
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {waiting}");
+        assert_eq!(waiting["state"], serde_json::json!("waiting"));
+        assert!(
+            !waiting.to_string().contains("WRONG_COOKIE_SENTINEL"),
+            "the poll answer echoed the cookie: {waiting}"
+        );
+        assert!(
+            cookies
+                .cookie_for_tenant_url(alice, &upstream_url)
+                .is_none(),
+            "a cookie that fails verification must not be kept"
+        );
+
+        // The right cookie solves only after the same-entry verification.
+        let (status, solved) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_poll",
+                &format!(r#"{{"handle":"{handle}","cookie":"cf_clearance=GOOD_COOKIE_SENTINEL"}}"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {solved}");
+        assert_eq!(solved["state"], serde_json::json!("solved"));
+        assert_eq!(
+            solved["streamUrl"],
+            serde_json::json!(format!("/extension-stream/{entry}"))
+        );
+        assert_eq!(solved["kind"], serde_json::json!("mp4"));
+        assert!(
+            !solved.to_string().contains("GOOD_COOKIE_SENTINEL"),
+            "the solved answer echoed the cookie: {solved}"
+        );
+        assert_eq!(
+            cookies
+                .cookie_for_tenant_url(alice, &upstream_url)
+                .as_deref(),
+            Some("cf_clearance=GOOD_COOKIE_SENTINEL")
+        );
+
+        // The tenant's own same-origin route now carries the cookie
+        // upstream; another tenant still gets not found before any fetch.
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed(
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri(format!("/extension-stream/{entry}")),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = body_text(response).await;
+        let requests = upstream.requests();
+        assert_eq!(
+            requests
+                .last()
+                .and_then(|request| request.headers.get("cookie").map(String::as_str)),
+            Some("cf_clearance=GOOD_COOKIE_SENTINEL"),
+            "the tenant route must carry the verified cookie upstream"
+        );
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                "bob",
+                HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri(format!("/extension-stream/{entry}")),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(upstream.requests().len(), requests.len());
+    }
+
+    #[tokio::test]
+    async fn browser_check_cancel_clears_the_tenant_cookie() {
+        let upstream = challenge_upstream();
+        let upstream_url = upstream
+            .base_url()
+            .join("bulk/challenge")
+            .expect("upstream url");
+        let server = build_test_server("browser-check-cancel");
+        let alice = claim_tenant(&server, "alice");
+        let (_entry, handle) = seed_browser_check(&server, alice, &upstream_url);
+        let cookies = server.app.pstream_proxy.cookies();
+        assert!(cookies.insert_for_tenant(
+            alice,
+            upstream_url.host_str().expect("mock host"),
+            "cf_clearance=GOOD_COOKIE_SENTINEL".to_string()
+        ));
+        let (status, cancelled) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_cancel",
+                &format!(r#"{{"handle":"{handle}"}}"#),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {cancelled}");
+        assert_eq!(cancelled["state"], serde_json::json!("cancelled"));
+        assert!(
+            !cancelled.to_string().contains("GOOD_COOKIE_SENTINEL"),
+            "the cancel answer echoed the cookie: {cancelled}"
+        );
+        assert!(
+            cookies
+                .cookie_for_tenant_url(alice, &upstream_url)
+                .is_none(),
+            "cancel must clear the tenant cookie"
+        );
+        // A plain poll now reports the terminal cancelled state.
+        let (status, polled) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command("browser_check_poll", &format!(r#"{{"handle":"{handle}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {polled}");
+        assert_eq!(polled["state"], serde_json::json!("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn browser_check_poll_rate_limits_cookie_submissions() {
+        let upstream = challenge_upstream();
+        let upstream_url = upstream
+            .base_url()
+            .join("bulk/challenge")
+            .expect("upstream url");
+        let server = build_test_server("browser-check-rate-limit");
+        let alice = claim_tenant(&server, "alice");
+        let (_entry, handle) = seed_browser_check(&server, alice, &upstream_url);
+        for attempt in 0..5 {
+            let (status, waiting) = invoke_json(
+                &server,
+                "alice",
+                &browser_check_command(
+                    "browser_check_poll",
+                    &format!(
+                        r#"{{"handle":"{handle}","cookie":"cf_clearance=WRONG_COOKIE_SENTINEL"}}"#
+                    ),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "attempt {attempt}: {waiting}");
+            assert_eq!(waiting["state"], serde_json::json!("waiting"));
+        }
+        let (status, refused) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_poll",
+                &format!(
+                    r#"{{"handle":"{handle}","cookie":"cf_clearance=WRONG_COOKIE_SENTINEL"}}"#
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "unexpected body: {refused}"
+        );
+        assert_eq!(refused["code"], serde_json::json!("VALIDATION"));
+        assert_eq!(refused["retryAfterSec"], serde_json::json!(60));
+        assert!(
+            !refused.to_string().contains("WRONG_COOKIE_SENTINEL"),
+            "the rate limit answer echoed the cookie: {refused}"
+        );
+    }
+
+    /// A headerless direct row: no same-origin entry exists for it.
+    const BROWSER_CHECK_DIRECT_PACK: &str = r#"{
+  "version": "1.0.0",
+  "sources": [{
+    "id": "app.marquee.browser-check-direct-test",
+    "name": "Browser Check Direct Test",
+    "version": "1.0.0",
+    "hosts": ["https://media.example.com"],
+    "kinds": ["hls"],
+    "code": "globalThis.marquee = { \"pstream.resolve\": function () { return { streams: [{ url: \"https://media.example.com/master.m3u8\", kind: \"hls\" }], embeds: [] }; } };"
+  }]
+}"#;
+
+    /// A header-bearing row whose sniffed format is native only.
+    const BROWSER_CHECK_NATIVE_PACK: &str = r#"{
+  "version": "1.0.0",
+  "sources": [{
+    "id": "app.marquee.browser-check-native-test",
+    "name": "Browser Check Native Test",
+    "version": "1.0.0",
+    "hosts": ["https://media.example.com"],
+    "kinds": ["hls"],
+    "code": "globalThis.marquee = { \"pstream.resolve\": function () { return { streams: [{ url: \"https://media.example.com/master.m3u8\", kind: \"hls\", headers: { referer: \"https://media.example.com/\" } }], embeds: [] }; } };"
+  }]
+}"#;
+
+    #[tokio::test]
+    async fn browser_check_probe_refuses_direct_and_native_rows() {
+        let server = build_test_server("browser-check-probe-rows");
+        let tenant = claim_tenant(&server, "alice");
+        seed_tmdb_movie(&server, 550);
+
+        let direct_id = seed_aether_pack(&server, tenant, BROWSER_CHECK_DIRECT_PACK);
+        seed_known_hint(&server, tenant, &direct_id).await;
+        let (status, probe) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_probe",
+                &format!(
+                    r#"{{"input":{{"extensionId":"{direct_id}","tmdbId":550,"type":"movie","streamIndex":0}}}}"#
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {probe}");
+        assert_eq!(probe["required"], serde_json::json!(false));
+        assert_eq!(probe["handle"], serde_json::json!(""));
+
+        let native_id = seed_aether_pack(&server, tenant, BROWSER_CHECK_NATIVE_PACK);
+        server
+            .app
+            .extensions
+            .seed_verify_hint(
+                tenant,
+                &native_id,
+                550,
+                "movie",
+                0,
+                crate::player::PlaybackFormatHint {
+                    container: Some("mkv".to_string()),
+                    video_codec: Some("h264".to_string()),
+                    audio_codec: Some("aac".to_string()),
+                    confidence: crate::player::FormatConfidence::Known,
+                },
+            )
+            .await;
+        let (status, probe) = invoke_json(
+            &server,
+            "alice",
+            &browser_check_command(
+                "browser_check_probe",
+                &format!(
+                    r#"{{"input":{{"extensionId":"{native_id}","tmdbId":550,"type":"movie","streamIndex":0}}}}"#
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {probe}");
+        assert_eq!(probe["required"], serde_json::json!(false));
+        assert_eq!(probe["handle"], serde_json::json!(""));
     }
 
     #[tokio::test]

@@ -79,6 +79,7 @@
     formatRuntime,
     preferredSubtitleId,
   } from "../format";
+  import { isTauri } from "../ipc";
   import { parseJellyfinItemId } from "../jellyfin";
   import { parsePlexItemId } from "../plex";
   import { NativeSession, type NativeErrorEvent } from "../player/native.svelte";
@@ -238,6 +239,14 @@
   let challengeUnavailable = $state("");
   let challengeToken = 0;
   let challengeButtonEl = $state<HTMLButtonElement>();
+  // On the web there is no popup: open returns the challenged page for the
+  // person to open in their own browser, and the scoped cookie they hand
+  // back is verified by one poll. The desktop Tauri path is unchanged.
+  const webChallenge = !isTauri();
+  let challengePageUrl = $state("");
+  let challengeCookie = $state("");
+  let challengeCookieError = $state("");
+  let challengeCookieEl = $state<HTMLInputElement>();
 
   let cancelled = false;
   let idleTimer: number | null = null;
@@ -582,6 +591,9 @@
       const probe = await browserCheckProbe(input);
       if (!probe.required || !probe.handle) return;
       challengeError = "";
+      challengePageUrl = "";
+      challengeCookie = "";
+      challengeCookieError = "";
       challenge = {
         handle: probe.handle,
         sourceName: probe.sourceName,
@@ -615,7 +627,17 @@
     try {
       const status = await browserCheckOpen(handle);
       if (!challenge || challenge.handle !== handle) return;
-      if (status.state === "waiting") {
+      if (status.state === "waiting" && status.pageUrl) {
+        // Web: no popup opens and nothing polls in the background. The
+        // person opens the page themselves and hands the cookie back
+        // through submitChallengeCookie, which verifies it on poll.
+        challengePageUrl = status.pageUrl;
+        challengeCookie = "";
+        challengeCookieError = "";
+        challenge = { ...challenge, state: "waiting" };
+        await tick();
+        challengeCookieEl?.focus();
+      } else if (status.state === "waiting") {
         challenge = { ...challenge, state: "waiting" };
         await tick();
         challengeButtonEl?.focus();
@@ -669,11 +691,65 @@
     }
   }
 
+  /**
+   * Web handoff: send the one scoped cookie value the person pasted. The
+   * field clears as soon as the value leaves it. Solved only after the
+   * server verified the cookie against the source; a waiting answer means
+   * the check is still open and the cookie was not kept.
+   */
+  async function submitChallengeCookie(): Promise<void> {
+    if (
+      !challenge ||
+      challenge.state !== "waiting" ||
+      challengeBusy ||
+      !challengePageUrl
+    ) {
+      return;
+    }
+    const handle = challenge.handle;
+    const cookie = challengeCookie.trim();
+    challengeCookie = "";
+    if (!cookie) {
+      challengeCookieError = "Paste the cf_clearance cookie value first.";
+      await tick();
+      challengeCookieEl?.focus();
+      return;
+    }
+    challengeBusy = true;
+    challengeCookieError = "";
+    try {
+      const status = await browserCheckPoll(handle, cookie);
+      if (!challenge || challenge.handle !== handle) return;
+      if (status.state === "solved") {
+        applyChallengeStatus(status);
+        return;
+      }
+      if (status.state === "waiting") {
+        challengeCookieError =
+          "That cookie did not clear the check. Solve the challenge on the opened page, copy the cf_clearance cookie again, and try once more. The cookie was not kept.";
+        await tick();
+        challengeCookieEl?.focus();
+        return;
+      }
+      applyChallengeStatus(status);
+    } catch (caught) {
+      if (!challenge || challenge.handle !== handle) return;
+      challengeCookieError = describeApiError(caught);
+      await tick();
+      challengeCookieEl?.focus();
+    } finally {
+      challengeBusy = false;
+    }
+  }
+
   function applyChallengeStatus(status: BrowserCheckStatus): void {
     if (!challenge) return;
     if (status.state === "solved") {
       challenge = null;
       challengeToken += 1;
+      challengePageUrl = "";
+      challengeCookie = "";
+      challengeCookieError = "";
       void retryAfterChallenge(status);
       return;
     }
@@ -681,7 +757,7 @@
     void tick().then(() => challengeButtonEl?.focus());
   }
 
-  /** Retry the loopback the check solved, on the plan already open. */
+  /** Retry the stream the check solved, on the plan already open. */
   async function retryAfterChallenge(result: BrowserCheckStatus): Promise<void> {
     const url = result.streamUrl;
     if (!url || !plan) {
@@ -712,6 +788,8 @@
     if (!challenge) return;
     const handle = challenge.handle;
     challengeError = "";
+    challengeCookie = "";
+    challengeCookieError = "";
     challengeToken += 1;
     let status: BrowserCheckStatus | null = null;
     try {
@@ -732,6 +810,17 @@
   async function restartChallenge(): Promise<void> {
     if (!challenge) return;
     challengeError = "";
+    if (webChallenge) {
+      // A web handle that cancelled or timed out is terminal on the
+      // server, so a retry starts a fresh probe instead of reopening it.
+      challenge = null;
+      challengePageUrl = "";
+      challengeCookie = "";
+      challengeCookieError = "";
+      challengeToken += 1;
+      await startChallengeProbe();
+      return;
+    }
     challenge = { ...challenge, state: "required" };
     await tick();
     await openChallenge();
@@ -4617,26 +4706,110 @@
       <p class="eyebrow">{challenge.sourceName}</p>
       <h1 id="challenge-title">{challenge.sourceName} needs a browser check</h1>
       {#if challenge.state === "waiting"}
-        <p class="error-copy">
-          Waiting for the browser check. Finish it in the window that opened.
-        </p>
-        <p class="error-hint">
-          The check runs in a private window at the source's own page. Marquee
-          keeps only the cookie it needs, in memory, and deletes it from the
-          window when it closes.
-        </p>
-        <div class="error-actions">
-          <button
-            class="button-paper"
-            bind:this={challengeButtonEl}
-            onclick={() => void cancelChallenge()}
-          >
-            Cancel
-          </button>
-        </div>
+        {#if webChallenge}
+          <p class="error-copy">
+            Open the challenged page in your browser and finish the check
+            there.
+          </p>
+          <p class="error-hint">
+            Then copy the cf_clearance cookie value for that host (in your
+            browser developer tools, under Application, Cookies) and paste
+            only that value here. Marquee asks the source once through the
+            server to confirm it, keeps it only in server memory for this
+            source while the check is open, and never shows it back. Marquee
+            does not solve the challenge for you.
+          </p>
+          {#if challengePageUrl}
+            <div class="error-actions">
+              <a
+                class="button-paper challenge-link"
+                href={challengePageUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Icon name="external" size={16} />
+                <span>Open the challenged page</span>
+              </a>
+            </div>
+            <form
+              class="challenge-cookie-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void submitChallengeCookie();
+              }}
+            >
+              <label class="challenge-cookie-field" for="challenge-cookie">
+                <span>cf_clearance cookie value</span>
+                <span class="challenge-cookie-input">
+                  <input
+                    id="challenge-cookie"
+                    type="password"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    placeholder="The cf_clearance value, or cf_clearance=value"
+                    bind:value={challengeCookie}
+                    bind:this={challengeCookieEl}
+                    disabled={challengeBusy}
+                  />
+                </span>
+              </label>
+              {#if challengeCookieError}
+                <p class="error-hint" role="alert">{challengeCookieError}</p>
+              {/if}
+              <div class="error-actions">
+                <button
+                  type="submit"
+                  class="button-paper"
+                  disabled={challengeBusy || !challengeCookie.trim()}
+                >
+                  <span>{challengeBusy ? "Checking" : "Check cookie"}</span>
+                </button>
+                <button
+                  type="button"
+                  class="button-line"
+                  onclick={() => void cancelChallenge()}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          {:else}
+            <div class="error-actions">
+              <button
+                class="button-paper"
+                bind:this={challengeButtonEl}
+                onclick={() => void cancelChallenge()}
+              >
+                Cancel
+              </button>
+            </div>
+          {/if}
+        {:else}
+          <p class="error-copy">
+            Waiting for the browser check. Finish it in the window that opened.
+          </p>
+          <p class="error-hint">
+            The check runs in a private window at the source's own page. Marquee
+            keeps only the cookie it needs, in memory, and deletes it from the
+            window when it closes.
+          </p>
+          <div class="error-actions">
+            <button
+              class="button-paper"
+              bind:this={challengeButtonEl}
+              onclick={() => void cancelChallenge()}
+            >
+              Cancel
+            </button>
+          </div>
+        {/if}
       {:else if challenge.state === "failed"}
         <p class="error-copy">
-          {challengeError || "The browser check window could not open."}
+          {challengeError ||
+            (webChallenge
+              ? "The challenged page link could not be prepared."
+              : "The browser check window could not open.")}
         </p>
         <p class="error-hint">
           Try again, or go back and pick another source.
@@ -4669,6 +4842,9 @@
         <p class="error-copy">The browser check did not finish.</p>
         <p class="error-hint">
           You can try again, or go back and pick another source.
+          {#if webChallenge}
+            The check ran out of time and any cookie handed back was cleared.
+          {/if}
         </p>
         <div class="error-actions">
           <button
@@ -4685,10 +4861,19 @@
         <p class="error-copy">
           This source asks for a browser check before it will play.
         </p>
-        <p class="error-hint">
-          A private window opens at the source's own page. Finish the check
-          there, including any checkbox, then come back.
-        </p>
+        {#if webChallenge}
+          <p class="error-hint">
+            The next step opens the source page in your own browser. Solve
+            the check there, including any checkbox, then hand the one
+            clearance cookie back on this panel. Marquee never solves it for
+            you.
+          </p>
+        {:else}
+          <p class="error-hint">
+            A private window opens at the source's own page. Finish the check
+            there, including any checkbox, then come back.
+          </p>
+        {/if}
         <div class="error-actions">
           <button
             class="button-paper"
@@ -5511,6 +5696,43 @@
   .error-actions :global(.button-line) {
     min-height: 40px;
     white-space: nowrap;
+  }
+
+  .challenge-link {
+    text-decoration: none;
+  }
+
+  .challenge-cookie-field {
+    display: block;
+    margin-top: 18px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .challenge-cookie-input {
+    display: flex;
+    align-items: center;
+    margin-top: 8px;
+    padding: 9px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    background: var(--bg);
+  }
+
+  .challenge-cookie-input input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-ui);
+    font-size: 13px;
+  }
+
+  .challenge-cookie-form .error-hint {
+    margin-top: 10px;
   }
 
   @keyframes spin {
