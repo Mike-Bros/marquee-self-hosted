@@ -22,4 +22,4 @@ This note records where the Marquee Self-Hosted source lives and how releases wi
 
 ## Current state
 
-No product code and no release exist yet. This note adds only this document.
+21 slices accepted and pushed to the private repo, latest `aca70bd` on `origin/main`. 12 local unpushed commits through `eb28441` cover native playback, the extension web API and the final real playback proof. No release, tag, image or publish exists. The extension web API plan is complete, and a real Iron Man movie played through the product Play button. The private repo is `graynb25/marquee-self-hosted`; the release repo `graynb25/marquee-releases` has nothing published.

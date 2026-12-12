@@ -20,4 +20,4 @@ Recorded from owner decisions on 2026-12-10.
 
 ## Current state
 
-No product code and no release exist yet. This slice adds only the root README and this charter.
+21 slices accepted and pushed to the private repo, latest `aca70bd` on `origin/main`. 12 local unpushed commits through `eb28441` cover native playback, the extension web API and the final real playback proof. No release, tag, image or publish exists. The extension web API plan is complete, and a real Iron Man movie played through the product Play button. The private repo is `graynb25/marquee-self-hosted`; the release repo `graynb25/marquee-releases` has nothing published.
