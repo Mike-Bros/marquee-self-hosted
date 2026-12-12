@@ -6,6 +6,8 @@ export function tmdb(size: TmdbSize, path: string): string {
   if (!path) return "";
   // Built-in public-domain artwork is stored as an absolute https URL.
   if (/^https?:\/\//i.test(path)) return path;
+  // Media-server artwork is a same-origin path served by this app's proxy.
+  if (path.startsWith("/media/")) return path;
   return `${BASE}/${size}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
