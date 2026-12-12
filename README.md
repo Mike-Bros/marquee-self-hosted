@@ -4,7 +4,7 @@ Marquee Self-Hosted is a separate self-hosted, multi-user product for a homelab.
 
 The product goal, approved decisions and boundaries are in [docs/PRODUCT-CHARTER.md](docs/PRODUCT-CHARTER.md).
 
-Status: 21 slices accepted and pushed to the private repo, latest `aca70bd` on `origin/main`. 12 local unpushed commits through `eb28441` cover native playback, the extension web API and the final real playback proof. No release, tag, image or publish exists. The extension web API plan is complete, and a real Iron Man movie played through the product Play button. The private repo is `graynb25/marquee-self-hosted`; the release repo `graynb25/marquee-releases` has nothing published.
+Status: v0.1.0 is released and tagged `v0.1.0`, with a `linux-amd64` image asset. CI runs the Rust and frontend gates on `main` and `staging`. The product covers the headless server, the browser frontend, multi-user scoping, the extension web API, Jellyfin, Plex and Stremio web support, and server-side native playback. The repository is `graynb25/marquee-self-hosted`. See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE-V0.1.0.md](docs/RELEASE-V0.1.0.md).
 
 ## Self-host today
 
@@ -15,4 +15,24 @@ Status: 21 slices accepted and pushed to the private repo, latest `aca70bd` on `
 - Each user sets their own TMDB key in Settings. TMDB keys are per-user, not deployment secrets.
 - Keep the app on an internal network only and do not publish the app port. `compose.example.yaml` has no `ports` section for the app on purpose; the front proxy joins the same internal network as the only path in.
 
-No image is published. The compose smoke used a proxy stand-in (a curl container on the same internal network), not a real front proxy, and only `linux/amd64` was built and run. See [docs/CONTAINER-PACKAGING.md](docs/CONTAINER-PACKAGING.md) for build stages, environment variables and the smoke limits.
+The v0.1.0 release carries a `linux-amd64` image tar. The compose smoke used a proxy stand-in (a curl container on the same internal network), not a real front proxy, and only `linux/amd64` was built and run. See [docs/CONTAINER-PACKAGING.md](docs/CONTAINER-PACKAGING.md) for build stages, environment variables and the smoke limits.
+
+## Docs
+
+- [Architecture](ARCHITECTURE.md): the axum server, the Svelte frontend, the front proxy, data model and deployment.
+- [Contributing](CONTRIBUTING.md): setup, checks, style, commits and legal policy.
+- [Security](SECURITY.md): the front proxy trust boundary, secret handling, tenancy and the extension policy.
+- [Privacy](PRIVACY.md): what a deployment stores, per-user scoping and deletion.
+- [Changelog](CHANGELOG.md): the 0.1.0 release and later changes.
+- [Code of Conduct](CODE_OF_CONDUCT.md): expected behaviour and enforcement.
+- [Third-party notices](THIRD-PARTY-NOTICES.md): the Rust and npm dependencies, fonts and runtime tools.
+- [Product Charter](docs/PRODUCT-CHARTER.md): product goal and approved decisions.
+- [Identity and trust](docs/IDENTITY-TRUST.md): the Remote-User identity contract.
+- [Per-user scoping](docs/PER-USER-SCOPING.md): users, tenants and the scoped data module.
+- [Container packaging](docs/CONTAINER-PACKAGING.md): the image, data volume, environment variables and front proxy.
+- [Release v0.1.0](docs/RELEASE-V0.1.0.md): the release record and its limits.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
