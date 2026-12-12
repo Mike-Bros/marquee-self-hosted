@@ -38,6 +38,7 @@ use crate::state::AppState;
 use crate::tmdb::normalize::NormalizedTitle;
 
 use super::media;
+use super::stremio as stremio_dispatch;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeRequest {
@@ -128,6 +129,33 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "media_progress_set" => to_value(media::media_progress_set(state, scope, &args).await?),
         "media_playback_open" => to_value(media::media_playback_open(state, scope, &args).await?),
         "media_server_open" => to_value(media::media_server_open(state, scope, &args).await?),
+        "stremio_addon_add" => {
+            to_value(stremio_dispatch::stremio_addon_add(state, scope, &args).await?)
+        }
+        "stremio_addon_list" => {
+            to_value(stremio_dispatch::stremio_addon_list(state, scope, &args).await?)
+        }
+        "stremio_addon_remove" => {
+            to_value(stremio_dispatch::stremio_addon_remove(state, scope, &args).await?)
+        }
+        "stremio_addon_toggle" => {
+            to_value(stremio_dispatch::stremio_addon_toggle(state, scope, &args).await?)
+        }
+        "stremio_addon_streams" => {
+            to_value(stremio_dispatch::stremio_addon_streams(state, scope, &args).await?)
+        }
+        "stremio_addon_health" => {
+            to_value(stremio_dispatch::stremio_addon_health(state, scope, &args).await?)
+        }
+        "stremio_addon_open" => {
+            to_value(stremio_dispatch::stremio_addon_open(state, scope, &args).await?)
+        }
+        "stremio_addon_plan" => {
+            to_value(stremio_dispatch::stremio_addon_plan(state, scope, &args).await?)
+        }
+        "stremio_addon_progress_set" => {
+            to_value(stremio_dispatch::stremio_addon_progress_set(state, scope, &args).await?)
+        }
         _ => Err(AppError::not_implemented()),
     }
 }

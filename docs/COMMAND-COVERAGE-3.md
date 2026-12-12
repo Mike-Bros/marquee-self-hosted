@@ -86,7 +86,9 @@ Not verified in this session: a browser click-through against a running server b
 
 The 16 Jellyfin and Plex media server commands are now implemented on the web surface: `media_server_add`, `jellyfin_quick_connect_start`, `jellyfin_quick_connect_poll`, `jellyfin_quick_connect_cancel`, `plex_pin_start`, `plex_pin_complete`, `plex_open_link`, `media_server_test`, `media_server_remove`, `media_server_list`, `media_server_browse`, `media_playback_plan`, `media_transcode_stop`, `media_progress_set`, `media_playback_open` and `media_server_open`. See `docs/MEDIA-SERVER-WEB.md` for the adaptation map, security design, reviewer fixes, gates and residuals.
 
-Still NOT_IMPLEMENTED: `offer_open`, the extension commands listed as still 501 below, the Stremio addon commands, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
+The nine Stremio addon commands are now implemented on the web surface: `stremio_addon_add`, `stremio_addon_list`, `stremio_addon_remove`, `stremio_addon_toggle`, `stremio_addon_streams`, `stremio_addon_health`, `stremio_addon_open`, `stremio_addon_plan` and `stremio_addon_progress_set`. See `docs/STREMIO-WEB.md` for the adaptation map, secret storage and same-origin design, the reviewer fix, gates and residuals.
+
+Still NOT_IMPLEMENTED: `offer_open`, the extension commands listed as still 501 below, the image cache commands, the native player commands and the updater commands. Each returns the structured `NOT_IMPLEMENTED` error with HTTP 501.
 
 `extension_list` and `extension_plan` are implemented (Phase 1a and Phase 2a, see `docs/EXTENSION-PACKS.md`). Phase 3a added the six management commands and Phase 3b added `extension_verify` and `extension_progress`, the latter also accepted as `extension_progress_set`.
 

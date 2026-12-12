@@ -27,12 +27,23 @@ pub struct StremioAddonRecord {
 }
 
 pub fn upsert_addon(conn: &Connection, addon: &StremioAddonRecord) -> AppResult<()> {
+    upsert_addon_for_tenant(conn, crate::db::scoped::MAINTENANCE_TENANT_ID, addon)
+}
+
+/// Store one addon row for one tenant. The tenant binds in the same statement,
+/// and the conflict target is the tenant-scoped primary key, so the same
+/// addon id can live in two tenants without either row touching the other.
+pub fn upsert_addon_for_tenant(
+    conn: &Connection,
+    tenant_id: i64,
+    addon: &StremioAddonRecord,
+) -> AppResult<()> {
     conn.execute(
         "INSERT INTO stremio_addons
-           (id, manifest_url, name, version, manifest_json, resources_json,
+           (tenant_id, id, manifest_url, name, version, manifest_json, resources_json,
             types_json, prefixes_json, enabled, installed_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-         ON CONFLICT(id) DO UPDATE SET
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(tenant_id, id) DO UPDATE SET
            manifest_url = excluded.manifest_url,
            name = excluded.name,
            version = excluded.version,
@@ -42,6 +53,7 @@ pub fn upsert_addon(conn: &Connection, addon: &StremioAddonRecord) -> AppResult<
            prefixes_json = excluded.prefixes_json,
            updated_at = excluded.updated_at",
         rusqlite::params![
+            tenant_id,
             addon.id,
             addon.manifest_url,
             addon.name,
@@ -59,23 +71,39 @@ pub fn upsert_addon(conn: &Connection, addon: &StremioAddonRecord) -> AppResult<
 }
 
 pub fn list_addons(conn: &Connection) -> AppResult<Vec<StremioAddonRecord>> {
+    list_addons_for_tenant(conn, crate::db::scoped::MAINTENANCE_TENANT_ID)
+}
+
+pub fn list_addons_for_tenant(
+    conn: &Connection,
+    tenant_id: i64,
+) -> AppResult<Vec<StremioAddonRecord>> {
     let mut statement = conn.prepare(
         "SELECT id, manifest_url, name, version, manifest_json, resources_json,
                 types_json, prefixes_json, enabled, installed_at, updated_at
          FROM stremio_addons
+         WHERE tenant_id = ?1
          ORDER BY installed_at ASC, id ASC",
     )?;
-    let rows = statement.query_map([], map_row)?;
+    let rows = statement.query_map([tenant_id], map_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 pub fn get_addon(conn: &Connection, id: &str) -> AppResult<Option<StremioAddonRecord>> {
+    get_addon_for_tenant(conn, crate::db::scoped::MAINTENANCE_TENANT_ID, id)
+}
+
+pub fn get_addon_for_tenant(
+    conn: &Connection,
+    tenant_id: i64,
+    id: &str,
+) -> AppResult<Option<StremioAddonRecord>> {
     let row = conn
         .query_row(
             "SELECT id, manifest_url, name, version, manifest_json, resources_json,
                     types_json, prefixes_json, enabled, installed_at, updated_at
-             FROM stremio_addons WHERE id = ?1",
-            [id],
+             FROM stremio_addons WHERE tenant_id = ?1 AND id = ?2",
+            rusqlite::params![tenant_id, id],
             map_row,
         )
         .optional()?;
@@ -99,9 +127,19 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StremioAddonRecord> {
 }
 
 pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> AppResult<()> {
+    set_enabled_for_tenant(conn, crate::db::scoped::MAINTENANCE_TENANT_ID, id, enabled)
+}
+
+pub fn set_enabled_for_tenant(
+    conn: &Connection,
+    tenant_id: i64,
+    id: &str,
+    enabled: bool,
+) -> AppResult<()> {
     let changed = conn.execute(
-        "UPDATE stremio_addons SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-        rusqlite::params![id, i64::from(enabled), now_secs()],
+        "UPDATE stremio_addons SET enabled = ?2, updated_at = ?3
+         WHERE tenant_id = ?1 AND id = ?4",
+        rusqlite::params![tenant_id, i64::from(enabled), now_secs(), id],
     )?;
     if changed == 0 {
         return Err(AppError::not_found("That Stremio addon is not installed."));
@@ -110,7 +148,14 @@ pub fn set_enabled(conn: &Connection, id: &str, enabled: bool) -> AppResult<()> 
 }
 
 pub fn remove_addon(conn: &Connection, id: &str) -> AppResult<()> {
-    let changed = conn.execute("DELETE FROM stremio_addons WHERE id = ?1", [id])?;
+    remove_addon_for_tenant(conn, crate::db::scoped::MAINTENANCE_TENANT_ID, id)
+}
+
+pub fn remove_addon_for_tenant(conn: &Connection, tenant_id: i64, id: &str) -> AppResult<()> {
+    let changed = conn.execute(
+        "DELETE FROM stremio_addons WHERE tenant_id = ?1 AND id = ?2",
+        rusqlite::params![tenant_id, id],
+    )?;
     if changed == 0 {
         return Err(AppError::not_found("That Stremio addon is not installed."));
     }
@@ -497,25 +542,47 @@ pub fn title_kind(conn: &Connection, title_id: i64) -> AppResult<String> {
 }
 
 pub fn insert_log(conn: &Connection, addon_id: &str, level: &str, message: &str) -> AppResult<()> {
+    insert_log_for_tenant(
+        conn,
+        crate::db::scoped::MAINTENANCE_TENANT_ID,
+        addon_id,
+        level,
+        message,
+    )
+}
+
+pub fn insert_log_for_tenant(
+    conn: &Connection,
+    tenant_id: i64,
+    addon_id: &str,
+    level: &str,
+    message: &str,
+) -> AppResult<()> {
     let level = match level {
         "warn" | "error" => level,
         _ => "info",
     };
     conn.execute(
-        "INSERT INTO stremio_addon_logs (addon_id, level, message, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![addon_id, level, sanitize_message(message), now_secs()],
+        "INSERT INTO stremio_addon_logs (tenant_id, addon_id, level, message, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            tenant_id,
+            addon_id,
+            level,
+            sanitize_message(message),
+            now_secs()
+        ],
     )?;
     conn.execute(
         "DELETE FROM stremio_addon_logs
-         WHERE addon_id = ?1
+         WHERE tenant_id = ?1 AND addon_id = ?2
            AND id NOT IN (
              SELECT id FROM stremio_addon_logs
-             WHERE addon_id = ?1
+             WHERE tenant_id = ?1 AND addon_id = ?2
              ORDER BY id DESC
-             LIMIT ?2
+             LIMIT ?3
            )",
-        rusqlite::params![addon_id, MAX_LOG_ROWS],
+        rusqlite::params![tenant_id, addon_id, MAX_LOG_ROWS],
     )?;
     Ok(())
 }
@@ -812,5 +879,51 @@ mod tests {
             Ok(())
         })
         .expect("meta fallback fills imdb");
+    }
+
+    #[test]
+    fn scoped_addons_stay_per_tenant_for_the_same_id() {
+        let db = Db::open_in_memory().expect("db opens");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO tenants (id, name, created_at, updated_at) VALUES (2, 'Second', 0, 0)",
+                [],
+            )?;
+            // The same addon id and the same manifest address live in two
+            // tenants at once, each with its own enabled flag and logs.
+            upsert_addon_for_tenant(conn, 1, &record("com.example.shared"))?;
+            let mut second = record("com.example.shared");
+            second.name = "Second Tenant Addon".to_string();
+            upsert_addon_for_tenant(conn, 2, &second)?;
+            set_enabled_for_tenant(conn, 2, "com.example.shared", false)?;
+            insert_log_for_tenant(conn, 1, "com.example.shared", "info", "tenant one log")?;
+            insert_log_for_tenant(conn, 2, "com.example.shared", "warn", "tenant two log")?;
+
+            let one = list_addons_for_tenant(conn, 1)?;
+            let two = list_addons_for_tenant(conn, 2)?;
+            assert_eq!(one.len(), 1);
+            assert_eq!(two.len(), 1);
+            assert!(
+                one[0].enabled,
+                "tenant two toggle must not touch tenant one"
+            );
+            assert!(!two[0].enabled);
+            assert_eq!(two[0].name, "Second Tenant Addon");
+
+            // A tenant with no such row answers as absent, never as found.
+            assert!(get_addon_for_tenant(conn, 3, "com.example.shared")?.is_none());
+            assert!(set_enabled_for_tenant(conn, 3, "com.example.shared", true).is_err());
+
+            // Removing one tenant's row cascades only its own logs.
+            remove_addon_for_tenant(conn, 1, "com.example.shared")?;
+            let remaining_logs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM stremio_addon_logs WHERE tenant_id = 2",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(remaining_logs, 1);
+            Ok(())
+        })
+        .expect("scoped tenant rows stay apart");
     }
 }

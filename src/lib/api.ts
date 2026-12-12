@@ -3001,10 +3001,14 @@ export async function stremioAddonOpen(
     }
     return { url: trimmed, displayHost };
   }
-  return call<PlayerSourceOpenResult>("stremio_addon_open", {
+  const result = await call<PlayerSourceOpenResult>("stremio_addon_open", {
     addonId,
     externalUrl: trimmed,
   });
+  // The desktop backend opens the handoff link itself. The web backend
+  // returns the validated token-free URL and the browser opens it here.
+  if (isWebBackend()) openExternalUrl(result.url);
+  return result;
 }
 
 export async function stremioAddonPlan(input: StremioAddonPlanInput): Promise<PlaybackPlan> {

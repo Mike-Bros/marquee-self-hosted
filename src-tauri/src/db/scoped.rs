@@ -624,6 +624,60 @@ pub fn extension_progress_set(
     crate::db::stremio::stremio_progress_set_for_tenant(conn, scope.tenant_id, write)
 }
 
+// ---------------------------------------------------------------------------
+// Stremio addons. Every statement binds the resolved tenant in the same
+// statement as the read or write, so a cross-tenant addon id answers exactly
+// like an unknown one. The manifest URL itself is never stored in these rows
+// on the web surface: the row keeps a non-secret digest placeholder and the
+// address lives in the encrypted secret store under the tenant scope.
+// ---------------------------------------------------------------------------
+
+pub fn stremio_addons_list(
+    conn: &Connection,
+    scope: Scope,
+) -> AppResult<Vec<crate::db::stremio::StremioAddonRecord>> {
+    crate::db::stremio::list_addons_for_tenant(conn, scope.tenant_id)
+}
+
+pub fn stremio_addon_get(
+    conn: &Connection,
+    scope: Scope,
+    addon_id: &str,
+) -> AppResult<Option<crate::db::stremio::StremioAddonRecord>> {
+    crate::db::stremio::get_addon_for_tenant(conn, scope.tenant_id, addon_id)
+}
+
+pub fn stremio_addon_upsert(
+    conn: &Connection,
+    scope: Scope,
+    addon: &crate::db::stremio::StremioAddonRecord,
+) -> AppResult<()> {
+    crate::db::stremio::upsert_addon_for_tenant(conn, scope.tenant_id, addon)
+}
+
+pub fn stremio_addon_set_enabled(
+    conn: &Connection,
+    scope: Scope,
+    addon_id: &str,
+    enabled: bool,
+) -> AppResult<()> {
+    crate::db::stremio::set_enabled_for_tenant(conn, scope.tenant_id, addon_id, enabled)
+}
+
+pub fn stremio_addon_remove(conn: &Connection, scope: Scope, addon_id: &str) -> AppResult<()> {
+    crate::db::stremio::remove_addon_for_tenant(conn, scope.tenant_id, addon_id)
+}
+
+pub fn stremio_addon_insert_log(
+    conn: &Connection,
+    scope: Scope,
+    addon_id: &str,
+    level: &str,
+    message: &str,
+) -> AppResult<()> {
+    crate::db::stremio::insert_log_for_tenant(conn, scope.tenant_id, addon_id, level, message)
+}
+
 pub fn continue_list(
     conn: &Connection,
     scope: Scope,

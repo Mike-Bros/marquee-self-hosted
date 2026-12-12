@@ -60,6 +60,11 @@ const MIGRATIONS: &[Migration] = &[
         note: "per-tenant extension package ids, storage, logs and built-in rows",
         sql: include_str!("../../migrations/0010_extension_tenancy.sql"),
     },
+    Migration {
+        version: 11,
+        note: "per-tenant Stremio addon ids and logs",
+        sql: include_str!("../../migrations/0011_stremio_tenancy.sql"),
+    },
 ];
 
 #[cfg(test)]

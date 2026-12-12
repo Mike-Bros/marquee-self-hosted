@@ -1069,9 +1069,11 @@
                     <span class="dot" aria-hidden="true">·</span>
                     <span class="num">v{addon.version}</span>
                   </p>
-                  <p class="extension-id">
-                    <span class="mono">{addon.manifestUrl}</span>
-                  </p>
+                  {#if addon.manifestUrl}
+                    <p class="extension-id">
+                      <span class="mono">{addon.manifestUrl}</span>
+                    </p>
+                  {/if}
                   <div class="chip-row">
                     {#each addon.resources as resource (resource)}
                       <span class="chip">{resource}</span>
@@ -1162,7 +1164,9 @@
                     <div class="log-line">
                       <span class="log-time num">Installed {formatHistoryWhen(addon.installedAt)}</span>
                       <span class="log-level">info</span>
-                      <span class="log-message">Manifest {addon.manifestUrl} stored as {addon.id}.</span>
+                      <span class="log-message">
+                        {#if addon.manifestUrl}Manifest {addon.manifestUrl} stored as {addon.id}.{:else}Stored as {addon.id}.{/if}
+                      </span>
                     </div>
                     <div class="log-line">
                       <span class="log-time num">Updated {formatHistoryWhen(addon.updatedAt)}</span>

@@ -267,6 +267,71 @@ pub fn media_server_token_present_scoped(tenant_id: i64, kind: &str, server_id: 
     matches!(read_entry(&media_server_user_scoped(tenant_id, kind, server_id)), Ok(Some(value)) if !value.trim().is_empty())
 }
 
+/// Tenant-scoped Stremio manifest entry names. A manifest URL can carry a
+/// per-user credential in its path, and the manifest document itself is
+/// stored beside it, so both live only in the encrypted store under the
+/// caller's tenant. Another tenant's entry is never readable, replaceable or
+/// clearable through this tenant's requests, even for the same addon id.
+pub fn stremio_manifest_url_user_scoped(tenant_id: i64, addon_id: &str) -> String {
+    format!("stremio:{tenant_id}:manifest-url:{addon_id}")
+}
+
+pub fn stremio_manifest_json_user_scoped(tenant_id: i64, addon_id: &str) -> String {
+    format!("stremio:{tenant_id}:manifest-json:{addon_id}")
+}
+
+pub fn read_stremio_manifest_url_scoped(
+    tenant_id: i64,
+    addon_id: &str,
+) -> AppResult<Option<String>> {
+    match read_entry(&stremio_manifest_url_user_scoped(tenant_id, addon_id))? {
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+pub fn write_stremio_manifest_url_scoped(
+    tenant_id: i64,
+    addon_id: &str,
+    value: &str,
+) -> AppResult<()> {
+    write_entry(
+        &stremio_manifest_url_user_scoped(tenant_id, addon_id),
+        value,
+    )
+}
+
+pub fn delete_stremio_manifest_url_scoped(tenant_id: i64, addon_id: &str) -> AppResult<()> {
+    delete_entry(&stremio_manifest_url_user_scoped(tenant_id, addon_id))
+}
+
+pub fn read_stremio_manifest_json_scoped(
+    tenant_id: i64,
+    addon_id: &str,
+) -> AppResult<Option<String>> {
+    match read_entry(&stremio_manifest_json_user_scoped(tenant_id, addon_id))? {
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => Ok(Some(value)),
+        None => Ok(None),
+    }
+}
+
+pub fn write_stremio_manifest_json_scoped(
+    tenant_id: i64,
+    addon_id: &str,
+    value: &str,
+) -> AppResult<()> {
+    write_entry(
+        &stremio_manifest_json_user_scoped(tenant_id, addon_id),
+        value,
+    )
+}
+
+pub fn delete_stremio_manifest_json_scoped(tenant_id: i64, addon_id: &str) -> AppResult<()> {
+    delete_entry(&stremio_manifest_json_user_scoped(tenant_id, addon_id))
+}
+
 pub fn read_tmdb_key() -> AppResult<Option<String>> {
     read_entry(TMDB_KEY_USER)
 }
@@ -435,5 +500,53 @@ mod tests {
         );
         delete_tmdb_key_for_subject(&subject).expect("delete");
         assert_eq!(read_tmdb_key_for_subject(&subject).expect("read"), None);
+    }
+
+    #[test]
+    fn scoped_stremio_manifests_are_per_tenant_and_encrypted() {
+        let dir =
+            std::env::temp_dir().join(format!("marquee-keyring-stremio-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        init_secret_store_path(dir.join("marquee-secret-store.json"));
+        let addon_id = format!("com.example.stremio{}", std::process::id());
+        let secret = "stremio-manifest-secret-path-value";
+
+        write_stremio_manifest_url_scoped(
+            41,
+            &addon_id,
+            &format!("https://addons.example.com/{secret}/manifest.json"),
+        )
+        .expect("write url");
+        write_stremio_manifest_json_scoped(41, &addon_id, "{\"id\":\"x\"}").expect("write json");
+        assert_eq!(
+            read_stremio_manifest_url_scoped(41, &addon_id).expect("read"),
+            Some(format!("https://addons.example.com/{secret}/manifest.json"))
+        );
+        assert_eq!(
+            read_stremio_manifest_json_scoped(41, &addon_id).expect("read"),
+            Some("{\"id\":\"x\"}".to_string())
+        );
+        // Another tenant and the unscoped name never read the entry.
+        assert_eq!(
+            read_stremio_manifest_url_scoped(42, &addon_id).expect("read"),
+            None
+        );
+        assert_eq!(
+            read_stremio_manifest_json_scoped(42, &addon_id).expect("read"),
+            None
+        );
+
+        delete_stremio_manifest_url_scoped(41, &addon_id).expect("delete url");
+        delete_stremio_manifest_json_scoped(41, &addon_id).expect("delete json");
+        assert_eq!(
+            read_stremio_manifest_url_scoped(41, &addon_id).expect("read"),
+            None
+        );
+
+        let raw = std::fs::read_to_string(store_path()).expect("store file");
+        assert!(
+            !raw.contains(secret),
+            "the encrypted store must not hold a plaintext manifest address"
+        );
     }
 }

@@ -5,6 +5,7 @@ pub mod front_proxy;
 pub mod media;
 pub mod media_proxy;
 pub mod native_player;
+pub mod stremio;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -435,6 +436,30 @@ mod tests {
     /// Tests use it only for paths that validate before any network call, so
     /// the value is never sent anywhere.
     fn build_test_server_with_key(name: &str, tmdb_key: Option<&str>) -> TestServer {
+        build_test_server_inner(name, tmdb_key, None)
+    }
+
+    /// A server whose Stremio service answers through a mock upstream, so
+    /// the nine Stremio commands run end to end without any network.
+    fn build_stremio_test_server(
+        name: &str,
+        upstream: crate::stremio::mock::MockStremioUpstream,
+    ) -> TestServer {
+        build_test_server_inner(
+            name,
+            None,
+            Some(std::sync::Arc::new(upstream)
+                as std::sync::Arc<
+                    dyn crate::stremio::service::StremioUpstream,
+                >),
+        )
+    }
+
+    fn build_test_server_inner(
+        name: &str,
+        tmdb_key: Option<&str>,
+        stremio_upstream: Option<std::sync::Arc<dyn crate::stremio::service::StremioUpstream>>,
+    ) -> TestServer {
         let root = std::env::temp_dir().join(format!(
             "marquee-self-hosted-test-{name}-{}",
             std::process::id()
@@ -448,7 +473,13 @@ mod tests {
         let db = crate::db::Db::open_in_memory().expect("memory db");
         let images =
             crate::image_cache::ImageCache::new(root.join("images"), "0.1.0").expect("images");
-        let app_state = crate::state::AppState::new(db, images, "0.1.0").expect("app state");
+        let mut app_state = crate::state::AppState::new(db, images, "0.1.0").expect("app state");
+        if let Some(upstream) = stremio_upstream {
+            let db = app_state.db.clone();
+            let version = app_state.version;
+            app_state.stremio =
+                crate::stremio::service::StremioService::new_for_tests(db, version, upstream);
+        }
         if let Some(key) = tmdb_key {
             app_state.tmdb.set_credential(
                 crate::security::keyring::Credential::from_key(key).expect("test credential"),
@@ -2117,8 +2148,6 @@ mod tests {
             "player_native_open",
             "player_native_command",
             "player_source_open",
-            "stremio_addon_list",
-            "stremio_addon_plan",
             "update_feed_probe",
         ] {
             let payload = format!(r#"{{"command":"{command}","args":{{}}}}"#);
@@ -3748,5 +3777,480 @@ mod tests {
                 "the logs leaked {sentinel}: {text}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stremio addons over the web surface, against a mock upstream.
+    // -----------------------------------------------------------------------
+
+    fn ensure_stremio_secret_store() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "marquee-stremio-dispatch-tests-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            crate::security::keyring::init_secret_store_path(dir.join("marquee-secret-store.json"));
+        });
+    }
+
+    fn stremio_mock(id: &str, secret: &str) -> crate::stremio::mock::MockStremioUpstream {
+        let manifest = serde_json::json!({
+            "id": id,
+            "name": "Example Streams",
+            "version": "1.2.0",
+            "resources": ["stream"],
+            "types": ["movie", "series"],
+            "idPrefixes": ["tt"]
+        });
+        let streams = serde_json::json!({
+            "streams": [
+                {
+                    "name": "Sample 1080p",
+                    "title": "Playable file",
+                    "url": format!("https://cdn.example.com/clip.mp4?token={secret}"),
+                    "subtitles": [
+                        {"id": "en", "url": "https://cdn.example.com/en.vtt", "lang": "en"},
+                        {"id": "de", "url": format!("https://cdn.example.com/de.vtt?token={secret}"), "lang": "de"}
+                    ]
+                },
+                {
+                    "name": "Watch page",
+                    "externalUrl": "https://watch.example.com/title/tt0137523"
+                },
+                {
+                    "name": "Token page",
+                    "externalUrl": format!("https://watch.example.com/token?access_token={secret}")
+                }
+            ]
+        });
+        crate::stremio::mock::MockStremioUpstream::new(manifest, streams)
+    }
+
+    fn seed_stremio_movie(server: &TestServer) {
+        server
+            .app
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO titles
+                        (kind, title, sort_title, year, runtime_min, status,
+                         metadata_json, fetched_at, updated_at)
+                      VALUES ('movie', 'Fight Club', 'fight club', 1999, 139,
+                              'Released', '{}', 100, 100)",
+                    [],
+                )?;
+                let id = conn.last_insert_rowid();
+                for (source, external) in [("tmdb", "550"), ("imdb", "tt0137523")] {
+                    conn.execute(
+                        "INSERT INTO external_ids
+                            (title_id, source, external_id, kind, is_primary, confidence,
+                             season_offset, episode_offset, updated_at)
+                          VALUES (?1, ?2, ?3, 'movie', 1, 1.0, 0, 0, 100)",
+                        rusqlite::params![id, source, external],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed movie");
+    }
+
+    fn stremio_command(command: &str, args: serde_json::Value) -> String {
+        serde_json::json!({ "command": command, "args": args }).to_string()
+    }
+
+    #[tokio::test]
+    async fn stremio_commands_refuse_a_missing_or_reserved_subject() {
+        ensure_stremio_secret_store();
+        let server = build_stremio_test_server(
+            "stremio-subject",
+            stremio_mock("com.example.web-subject", "subject-secret"),
+        );
+        let payloads = [
+            stremio_command(
+                "stremio_addon_add",
+                serde_json::json!({ "manifestUrl": "https://addons.example.com/manifest.json" }),
+            ),
+            stremio_command("stremio_addon_list", serde_json::json!({})),
+            stremio_command(
+                "stremio_addon_remove",
+                serde_json::json!({ "addonId": "com.example.web-subject" }),
+            ),
+            stremio_command(
+                "stremio_addon_toggle",
+                serde_json::json!({ "addonId": "com.example.web-subject", "enabled": false }),
+            ),
+            stremio_command(
+                "stremio_addon_streams",
+                serde_json::json!({ "input": { "titleId": "tmdb:movie:550" } }),
+            ),
+            stremio_command(
+                "stremio_addon_health",
+                serde_json::json!({ "addonId": "com.example.web-subject" }),
+            ),
+            stremio_command(
+                "stremio_addon_open",
+                serde_json::json!({
+                    "addonId": "com.example.web-subject",
+                    "externalUrl": "https://watch.example.com/title"
+                }),
+            ),
+            stremio_command(
+                "stremio_addon_plan",
+                serde_json::json!({ "input": { "addonId": "com.example.web-subject", "videoId": "tt0137523" } }),
+            ),
+            stremio_command(
+                "stremio_addon_progress_set",
+                serde_json::json!({ "input": {
+                    "titleId": "tmdb:movie:550", "videoId": "tt0137523",
+                    "addonId": "com.example.web-subject", "event": "progress",
+                    "positionSec": 1, "durationSec": 100
+                } }),
+            ),
+        ];
+        for subject in ["   ", crate::db::scoped::MAINTENANCE_SUBJECT] {
+            for payload in &payloads {
+                let (status, value) = invoke_json(&server, subject, payload).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "subject {subject:?} must be refused for {payload}: {value}"
+                );
+                assert_eq!(value["code"], serde_json::json!("UNAUTHORIZED"));
+            }
+        }
+
+        // No front proxy proof at all is refused before dispatch too.
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/invoke")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(TestBody::from(
+                r#"{"command":"stremio_addon_list","args":{}}"#,
+            ))
+            .expect("request");
+        let response = server
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn stremio_arguments_refuse_smuggled_fields_at_both_levels() {
+        ensure_stremio_secret_store();
+        let server = build_stremio_test_server(
+            "stremio-strict",
+            stremio_mock("com.example.web-strict", "strict-secret"),
+        );
+        let payloads = [
+            // Top level smuggles: a tenant, a token, a URL and a local path
+            // have no documented field to ride in.
+            stremio_command(
+                "stremio_addon_add",
+                serde_json::json!({ "manifestUrl": "https://addons.example.com/manifest.json", "tenantId": 9 }),
+            ),
+            stremio_command("stremio_addon_list", serde_json::json!({ "tenantId": 9 })),
+            stremio_command(
+                "stremio_addon_remove",
+                serde_json::json!({ "addonId": "com.example.web-strict", "url": "https://evil.example.com/x.mp4" }),
+            ),
+            stremio_command(
+                "stremio_addon_toggle",
+                serde_json::json!({ "addonId": "com.example.web-strict", "enabled": true, "token": "abc" }),
+            ),
+            stremio_command(
+                "stremio_addon_health",
+                serde_json::json!({ "addonId": "com.example.web-strict", "header": "Authorization: Bearer x" }),
+            ),
+            stremio_command(
+                "stremio_addon_open",
+                serde_json::json!({ "addonId": "com.example.web-strict", "externalUrl": "https://watch.example.com/a", "path": "D:\\secret" }),
+            ),
+            // Nested input smuggles.
+            stremio_command(
+                "stremio_addon_streams",
+                serde_json::json!({ "input": { "titleId": "tmdb:movie:550", "url": "https://evil.example.com/x.mp4" } }),
+            ),
+            stremio_command(
+                "stremio_addon_plan",
+                serde_json::json!({ "input": { "addonId": "com.example.web-strict", "videoId": "tt0137523", "url": "https://evil.example.com/x.mp4" } }),
+            ),
+            stremio_command(
+                "stremio_addon_progress_set",
+                serde_json::json!({ "input": {
+                    "titleId": "tmdb:movie:550", "videoId": "tt0137523",
+                    "addonId": "com.example.web-strict", "event": "progress",
+                    "positionSec": 1, "durationSec": 100, "tenantId": 9
+                } }),
+            ),
+        ];
+        for payload in &payloads {
+            let (status, value) = invoke_json(&server, "alice", payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{payload} must be refused: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+        }
+
+        // A refused add writes nothing.
+        let (status, list) = invoke_json(
+            &server,
+            "alice",
+            &stremio_command("stremio_addon_list", serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn stremio_add_list_toggle_health_open_and_remove_flow() {
+        ensure_stremio_secret_store();
+        let secret = format!("web-flow-secret-{}", std::process::id());
+        let addon_id = "com.example.web-flow";
+        let server = build_stremio_test_server("stremio-flow", stremio_mock(addon_id, &secret));
+
+        let empty_list = stremio_command("stremio_addon_list", serde_json::json!({}));
+        let (status, list) = invoke_json(&server, "alice", &empty_list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list, serde_json::json!([]), "the nine must not stay 501");
+
+        let add = stremio_command(
+            "stremio_addon_add",
+            serde_json::json!({ "manifestUrl": format!("https://addons.example.com/{secret}/manifest.json") }),
+        );
+        let (status, info) = invoke_json(&server, "alice", &add).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {info}");
+        assert_eq!(info["id"], serde_json::json!(addon_id));
+        assert_eq!(info["manifestUrl"], serde_json::json!(""));
+        let wire = info.to_string();
+        assert!(!wire.contains(&secret), "{wire}");
+        assert!(!wire.contains("addons.example.com"), "{wire}");
+
+        let (status, list) = invoke_json(&server, "alice", &empty_list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().expect("list").len(), 1);
+        let (status, bob_list) = invoke_json(&server, "bob", &empty_list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bob_list, serde_json::json!([]));
+
+        // Cross-tenant targets answer exactly like unknown ids.
+        for payload in [
+            stremio_command(
+                "stremio_addon_toggle",
+                serde_json::json!({ "addonId": addon_id, "enabled": false }),
+            ),
+            stremio_command(
+                "stremio_addon_health",
+                serde_json::json!({ "addonId": addon_id }),
+            ),
+            stremio_command(
+                "stremio_addon_open",
+                serde_json::json!({ "addonId": addon_id, "externalUrl": "https://watch.example.com/title" }),
+            ),
+            stremio_command(
+                "stremio_addon_remove",
+                serde_json::json!({ "addonId": addon_id }),
+            ),
+        ] {
+            let (status, value) = invoke_json(&server, "bob", &payload).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "bob must not reach alice addon: {payload}: {value}"
+            );
+            assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        }
+
+        let toggle = stremio_command(
+            "stremio_addon_toggle",
+            serde_json::json!({ "addonId": addon_id, "enabled": false }),
+        );
+        let (status, info) = invoke_json(&server, "alice", &toggle).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {info}");
+        assert_eq!(info["enabled"], serde_json::json!(false));
+
+        let health = stremio_command(
+            "stremio_addon_health",
+            serde_json::json!({ "addonId": addon_id }),
+        );
+        let (status, health) = invoke_json(&server, "alice", &health).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {health}");
+        assert_eq!(health["ok"], serde_json::json!(true));
+        assert!(!health.to_string().contains(&secret));
+
+        // Re-enable before the open checks: a disabled addon refuses opens.
+        let enable = stremio_command(
+            "stremio_addon_toggle",
+            serde_json::json!({ "addonId": addon_id, "enabled": true }),
+        );
+        let (status, info) = invoke_json(&server, "alice", &enable).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {info}");
+        assert_eq!(info["enabled"], serde_json::json!(true));
+
+        let open = stremio_command(
+            "stremio_addon_open",
+            serde_json::json!({ "addonId": addon_id, "externalUrl": "https://watch.example.com/title/tt0137523" }),
+        );
+        let (status, opened) = invoke_json(&server, "alice", &open).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {opened}");
+        assert_eq!(
+            opened["url"],
+            serde_json::json!("https://watch.example.com/title/tt0137523")
+        );
+        assert_eq!(
+            opened["displayHost"],
+            serde_json::json!("watch.example.com")
+        );
+
+        // A token-bearing handoff is refused and the secret never echoes.
+        let token_open = stremio_command(
+            "stremio_addon_open",
+            serde_json::json!({ "addonId": addon_id, "externalUrl": format!("https://watch.example.com/title?token={secret}") }),
+        );
+        let (status, value) = invoke_json(&server, "alice", &token_open).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("EXT_DENIED"));
+        assert!(!value.to_string().contains(&secret));
+
+        // A disabled addon refuses the open, exactly as on desktop.
+        let (status, _) = invoke_json(&server, "alice", &toggle).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, value) = invoke_json(&server, "alice", &open).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected body: {value}"
+        );
+        assert_eq!(value["code"], serde_json::json!("EXT_DISABLED"));
+
+        let remove = stremio_command(
+            "stremio_addon_remove",
+            serde_json::json!({ "addonId": addon_id }),
+        );
+        let (status, _) = invoke_json(&server, "alice", &remove).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, list) = invoke_json(&server, "alice", &empty_list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list, serde_json::json!([]));
+
+        // The same addon id installs cleanly in the other tenant afterwards.
+        let (status, info) = invoke_json(&server, "bob", &add).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {info}");
+        assert_eq!(info["id"], serde_json::json!(addon_id));
+    }
+
+    #[tokio::test]
+    async fn stremio_streams_plan_and_progress_are_tenant_bound_and_same_origin() {
+        ensure_stremio_secret_store();
+        let secret = format!("web-streams-secret-{}", std::process::id());
+        let addon_id = "com.example.web-streams";
+        let server = build_stremio_test_server("stremio-streams", stremio_mock(addon_id, &secret));
+        seed_stremio_movie(&server);
+
+        let add = stremio_command(
+            "stremio_addon_add",
+            serde_json::json!({ "manifestUrl": "https://addons.example.com/manifest.json" }),
+        );
+        let (status, _) = invoke_json(&server, "alice", &add).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let streams = stremio_command(
+            "stremio_addon_streams",
+            serde_json::json!({ "input": { "titleId": "tmdb:movie:550", "season": null, "episode": null } }),
+        );
+        let (status, result) = invoke_json(&server, "alice", &streams).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {result}");
+        let wire = result.to_string();
+        assert!(!wire.contains(&secret), "{wire}");
+        assert!(!wire.contains("cdn.example.com"), "{wire}");
+        let items = result["streams"].as_array().expect("streams");
+        assert_eq!(items.len(), 2, "token handoff dropped: {wire}");
+        let playable = items
+            .iter()
+            .find(|item| item["playable"] == serde_json::json!(true))
+            .expect("playable");
+        let playable_url = playable["url"].as_str().expect("playable url");
+        assert!(
+            playable_url.starts_with("/extension-stream/"),
+            "{playable_url}"
+        );
+        assert_eq!(playable["subtitles"].as_array().expect("subs").len(), 1);
+        assert!(playable["subtitles"][0]["url"]
+            .as_str()
+            .expect("subtitle url")
+            .starts_with("/extension-stream/"));
+
+        let (status, bob_result) = invoke_json(&server, "bob", &streams).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {bob_result}");
+        assert_eq!(bob_result["streams"], serde_json::json!([]));
+        assert_eq!(bob_result["queriedAddons"], serde_json::json!([]));
+
+        let plan_payload = stremio_command(
+            "stremio_addon_plan",
+            serde_json::json!({ "input": { "addonId": addon_id, "videoId": "tt0137523", "streamIndex": 0, "startPositionSec": null } }),
+        );
+        let (status, plan) = invoke_json(&server, "alice", &plan_payload).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {plan}");
+        let wire = plan.to_string();
+        assert!(!wire.contains(&secret), "{wire}");
+        assert!(!wire.contains("cdn.example.com"), "{wire}");
+        assert!(!wire.contains("addons.example.com"), "{wire}");
+        let plan_url = plan["url"].as_str().expect("plan url");
+        assert!(plan_url.starts_with("/extension-stream/"), "{plan_url}");
+        assert_eq!(plan["variants"][0]["url"], plan["url"]);
+        assert_eq!(plan["sourcePage"], serde_json::json!(""));
+        assert_eq!(plan["subtitles"].as_array().expect("subs").len(), 1);
+
+        // Bob cannot plan through alice addon, and the proxy entry behind
+        // alice plan answers not found for him without any upstream fetch.
+        let (status, value) = invoke_json(&server, "bob", &plan_payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                "bob",
+                HttpRequest::builder().method(Method::GET).uri(plan_url),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let progress = stremio_command(
+            "stremio_addon_progress_set",
+            serde_json::json!({ "input": {
+                "titleId": "tmdb:movie:550", "videoId": "tt0137523",
+                "addonId": addon_id, "event": "progress",
+                "positionSec": 90, "durationSec": 100, "paused": false
+            } }),
+        );
+        let (status, summary) = invoke_json(&server, "alice", &progress).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {summary}");
+        assert_eq!(summary["percent"], serde_json::json!(90));
+
+        let (status, value) = invoke_json(&server, "bob", &progress).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("NOT_FOUND"));
+
+        // A video id that does not belong to the title is refused.
+        let wrong = stremio_command(
+            "stremio_addon_progress_set",
+            serde_json::json!({ "input": {
+                "titleId": "tmdb:movie:550", "videoId": "tt9999999",
+                "addonId": addon_id, "event": "progress",
+                "positionSec": 1, "durationSec": 100, "paused": false
+            } }),
+        );
+        let (status, value) = invoke_json(&server, "alice", &wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
+        assert_eq!(value["code"], serde_json::json!("VALIDATION"));
     }
 }
