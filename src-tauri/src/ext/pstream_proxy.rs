@@ -196,14 +196,11 @@ impl fmt::Debug for ChallengeCookieStore {
 /// a loopback http URL. No browser check can store a cookie for a loopback
 /// host, so release behavior is unchanged.
 fn cookie_scheme_allowed(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
     #[cfg(test)]
     if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) {
         return true;
     }
-    false
+    url.scheme() == "https"
 }
 
 /// A cookie host is a plain lowercase DNS name. No scheme, port, path, user
