@@ -1,6 +1,8 @@
 /node_modules/
 /src-tauri/target/
 /data/
+/.knowledge/
+__pycache__/
 marquee-secret-store.json
 marquee-secret-store.json.tmp
 *.tmp
