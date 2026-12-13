@@ -1,0 +1,45 @@
+{
+  "claim": {
+    "check": "occurrences:    def test_",
+    "confidence": "proven",
+    "key": "knowledge.layer.tests",
+    "object_text": "8",
+    "predicate": "count",
+    "source": "tools/knowledge/test_knowledge_layer.py",
+    "subject": "Knowledge layer tests",
+    "unit": "tests",
+    "value": 8
+  },
+  "cluster": "Cluster Verification and gates",
+  "evidence": "8 of 8 unit tests pass; validate --slice knowledge-layer-accepted passes; .knowledge is git ignored",
+  "id": "knowledge-layer-accepted",
+  "schema": "marquee-slice-claim/v1",
+  "source": "Owner-directed adoption relayed by the augur lead, 2026-12-13; this worker session",
+  "summary": "Knowledge layer adopted: append-only evidence store, typed claim graph, one validated claim per slice, and a hard validator gate before done.",
+  "tags": [
+    "sibling",
+    "workflow",
+    "knowledge",
+    "evidence"
+  ],
+  "title": "Marquee Self-Hosted knowledge layer",
+  "vault": {
+    "body_file": "knowledge/slices/knowledge-layer-accepted.body.md",
+    "body_sha256": "527d81a4244b78f6427b8edeeb2e8b9b3475fbb665d27e3531c800d83ff9c72b",
+    "claim_manifest": "knowledge/slices/knowledge-layer-accepted.json",
+    "cluster": "Cluster Verification and gates",
+    "command": "powershell -NoProfile -ExecutionPolicy Bypass -File '.opencode/skills/marquee-selfhosted-orientation/vault-note.ps1' -NoteId 'marquee-selfhosted-knowledge-layer' -Title 'Marquee Self-Hosted knowledge layer' -Tags 'sibling,workflow,knowledge,evidence' -Summary 'Knowledge layer adopted: append-only evidence store, typed claim graph, one validated claim per slice, and a hard validator gate before done.' -Source 'Owner-directed adoption relayed by the augur lead, 2026-12-13; this worker session' -Evidence '8 of 8 unit tests pass; validate --slice knowledge-layer-accepted passes; .knowledge is git ignored' -Cluster 'Cluster Verification and gates' -BodyFile 'knowledge/slices/knowledge-layer-accepted.body.md' -ClaimManifest 'knowledge/slices/knowledge-layer-accepted.json'",
+    "evidence": "8 of 8 unit tests pass; validate --slice knowledge-layer-accepted passes; .knowledge is git ignored",
+    "note_id": "marquee-selfhosted-knowledge-layer",
+    "project_folder": "Marquee Self-Hosted Project",
+    "source": "Owner-directed adoption relayed by the augur lead, 2026-12-13; this worker session",
+    "summary": "Knowledge layer adopted: append-only evidence store, typed claim graph, one validated claim per slice, and a hard validator gate before done.",
+    "tags": [
+      "sibling",
+      "workflow",
+      "knowledge",
+      "evidence"
+    ],
+    "title": "Marquee Self-Hosted knowledge layer"
+  }
+}
