@@ -33,7 +33,7 @@ use crate::player::{
     FormatConfidence, PlaybackDecoder, PlaybackHeader, PlaybackKind, PlaybackPlan,
     PlaybackSubtitle, PlaybackVariant,
 };
-use crate::security::keyring::{read_tmdb_key, Credential};
+use crate::security::keyring::{read_tmdb_key, read_tmdb_key_for_subject, Credential};
 use crate::tmdb::service::TmdbService;
 
 const MAX_CONCURRENT_CALLS: usize = 4;
@@ -1463,8 +1463,14 @@ impl ExtensionService {
         proxy: Arc<PstreamProxy>,
         input: PstreamPlanInput,
     ) -> AppResult<PlaybackPlan> {
-        self.plan_in(proxy, Scope::maintenance(), input, StreamMode::Loopback)
-            .await
+        self.plan_in(
+            proxy,
+            Scope::maintenance(),
+            None,
+            input,
+            StreamMode::Loopback,
+        )
+        .await
     }
 
     /// The web-surface plan. The extension row, storage and logs bind the
@@ -1473,13 +1479,16 @@ impl ExtensionService {
     /// The caller must still pass the result through
     /// `NativePlayback::prepare_plan` before it reaches a browser: that step
     /// turns a native row into a server session and consumes its headers.
+    /// The verified subject is passed on so the background season cache uses
+    /// the same TMDB credential the caller's other reads use.
     pub async fn plan_scoped(
         &self,
         proxy: Arc<PstreamProxy>,
         scope: Scope,
+        subject: &str,
         input: PstreamPlanInput,
     ) -> AppResult<PlaybackPlan> {
-        self.plan_in(proxy, scope, input, StreamMode::SameOrigin)
+        self.plan_in(proxy, scope, Some(subject), input, StreamMode::SameOrigin)
             .await
     }
 
@@ -1487,6 +1496,7 @@ impl ExtensionService {
         &self,
         proxy: Arc<PstreamProxy>,
         scope: Scope,
+        subject: Option<&str>,
         input: PstreamPlanInput,
         mode: StreamMode,
     ) -> AppResult<PlaybackPlan> {
@@ -1568,7 +1578,7 @@ impl ExtensionService {
         let display_title = pstream_display_title(&title, &media_type, season, episode);
         // Extension titles often have no cached episodes, which leaves Up next
         // empty. Fill the one season this plan needs without holding the plan.
-        self.ensure_season_episodes(tmdb_id, &media_type, season)
+        self.ensure_season_episodes(subject, tmdb_id, &media_type, season)
             .await;
         let episode_id = episode_row.map(|(id, _)| id).unwrap_or(0);
         let mut args = serde_json::json!({
@@ -2036,24 +2046,27 @@ impl ExtensionService {
     }
 
     pub async fn progress(&self, input: PstreamProgressInput) -> AppResult<ProgressSummary> {
-        self.progress_in(Scope::maintenance(), input).await
+        self.progress_in(Scope::maintenance(), None, input).await
     }
 
     /// The web-surface progress write. The extension row and every playback,
     /// history and library row bind the caller's tenant, so another tenant's
     /// extension answers not found and nothing lands in a tenant the caller
-    /// cannot see.
+    /// cannot see. The verified subject is passed on for the background season
+    /// cache.
     pub async fn progress_scoped(
         &self,
         scope: Scope,
+        subject: &str,
         input: PstreamProgressInput,
     ) -> AppResult<ProgressSummary> {
-        self.progress_in(scope, input).await
+        self.progress_in(scope, Some(subject), input).await
     }
 
     async fn progress_in(
         &self,
         scope: Scope,
+        subject: Option<&str>,
         input: PstreamProgressInput,
     ) -> AppResult<ProgressSummary> {
         let (extension_id, event, season, episode) = validate_progress_input(&input)?;
@@ -2064,7 +2077,7 @@ impl ExtensionService {
         let duration = input.duration_sec.clamp(0, 100 * 60 * 60);
         let played_hint =
             duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(90);
-        self.ensure_season_episodes(tmdb_id, &media_type, season)
+        self.ensure_season_episodes(subject, tmdb_id, &media_type, season)
             .await;
         let db = self.db.clone();
         db.run(move |conn| {
@@ -2118,7 +2131,19 @@ impl ExtensionService {
     /// Fetch one season's episodes when an extension plan or progress write is
     /// the first one to notice the gap. The fetch runs in the background: a
     /// slow or offline TMDB never delays or fails playback.
-    async fn ensure_season_episodes(&self, tmdb_id: i64, media_type: &str, season: i64) {
+    ///
+    /// The subject is the verified caller when the web surface is the origin
+    /// of the write. Its own stored TMDB key is used first, exactly as
+    /// `AppState::tmdb_for` does, and the deployment default is only a
+    /// fallback when the subject has no own entry. The maintenance paths have
+    /// no subject and keep the deployment default.
+    async fn ensure_season_episodes(
+        &self,
+        subject: Option<&str>,
+        tmdb_id: i64,
+        media_type: &str,
+        season: i64,
+    ) {
         if media_type != "series" {
             return;
         }
@@ -2129,8 +2154,17 @@ impl ExtensionService {
             return;
         }
         let db = self.db.clone();
-        let credential = self.tmdb_credential.clone();
+        let test_credential = self.tmdb_credential.clone();
+        let subject = subject.map(str::to_string);
         tokio::spawn(async move {
+            let credential = match test_credential {
+                Some(credential) => Some(credential),
+                None => {
+                    tokio::task::spawn_blocking(move || season_tmdb_credential(subject.as_deref()))
+                        .await
+                        .unwrap_or_default()
+                }
+            };
             let result = refresh_season_episodes(&db, credential, tmdb_id, season).await;
             if let Err(error) = result {
                 tracing::warn!(
@@ -2193,12 +2227,6 @@ async fn refresh_season_episodes(
     let language = db
         .run(|conn| Ok(db::settings::load(conn)?.language))
         .await?;
-    let credential = credential.or_else(|| {
-        read_tmdb_key()
-            .ok()
-            .flatten()
-            .and_then(|raw| Credential::from_key(&raw).ok())
-    });
     let Some(tmdb) = TmdbService::new(db.clone(), env!("CARGO_PKG_VERSION"), credential).ok()
     else {
         return Ok(());
@@ -2207,6 +2235,50 @@ async fn refresh_season_episodes(
     let season_detail = fetched.value;
     db.run(move |conn| crate::db::catalog::upsert_season_detail(conn, internal, &season_detail))
         .await
+}
+
+/// Resolve the TMDB credential for one background season fetch. The rule
+/// matches `AppState::tmdb_for`: the subject's own stored key first, the
+/// deployment default only when the subject has no own entry. A stored key
+/// that no longer parses yields no credential instead of borrowing the
+/// default, and no key value is ever logged.
+fn season_tmdb_credential(subject: Option<&str>) -> Option<Credential> {
+    let subject_key = match subject {
+        Some(subject) => match read_tmdb_key_for_subject(subject) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "TMDB key lookup failed for the season cache"
+                );
+                return None;
+            }
+        },
+        None => None,
+    };
+    let deployment_key = read_tmdb_key().ok().flatten();
+    choose_tmdb_credential(subject_key.as_deref(), deployment_key.as_deref())
+}
+
+/// The precedence rule on its own, kept out of the secret store so it is
+/// tested directly.
+fn choose_tmdb_credential(
+    subject_key: Option<&str>,
+    deployment_key: Option<&str>,
+) -> Option<Credential> {
+    match subject_key {
+        Some(raw) => match Credential::from_key(raw) {
+            Ok(credential) => Some(credential),
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code.as_str(),
+                    "stored TMDB key for this subject is not usable"
+                );
+                None
+            }
+        },
+        None => deployment_key.and_then(|raw| Credential::from_key(raw).ok()),
+    }
 }
 
 /// One cache lookup per picker resolve. The key leaves out the IMDb id on
@@ -4301,6 +4373,119 @@ globalThis.marquee = {
         assert_eq!(
             entries[0].next_episode.as_ref().map(|next| next.episode),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn season_credential_follows_the_subject_first_rule() {
+        let subject = "subject-key-0123456789";
+        let deployment = "deployment-key-0123456789";
+        assert_eq!(
+            choose_tmdb_credential(Some(subject), Some(deployment))
+                .map(|credential| credential.secret().to_string()),
+            Some(subject.to_string()),
+            "the caller's own key must win over the deployment default"
+        );
+        assert_eq!(
+            choose_tmdb_credential(None, Some(deployment))
+                .map(|credential| credential.secret().to_string()),
+            Some(deployment.to_string()),
+            "the deployment default is the fallback when the caller has no key"
+        );
+        assert_eq!(
+            choose_tmdb_credential(Some("short"), Some(deployment)),
+            None,
+            "an unusable stored key must not borrow the deployment default"
+        );
+        assert_eq!(choose_tmdb_credential(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn season_cache_uses_the_subject_key_without_a_deployment_default() {
+        let dir =
+            std::env::temp_dir().join(format!("marquee-ext-season-key-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::security::keyring::init_secret_store_path(dir.join("marquee-secret-store.json"));
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key().expect("deployment key"),
+            None,
+            "this test needs no deployment default, or it would not prove the subject path"
+        );
+        let subject = format!("season-subject-{}", std::process::id());
+        crate::security::keyring::write_tmdb_key_for_subject(&subject, "subjectkey123456789")
+            .expect("write subject key");
+
+        let db = Db::open_in_memory().expect("db");
+        db.with_conn(|conn| {
+            let now = crate::db::now_secs();
+            conn.execute(
+                "INSERT INTO titles
+                   (kind, title, sort_title, year, runtime_min, status, metadata_json, fetched_at,
+                    updated_at)
+                 VALUES ('series', 'Subject Show', 'subject show', 2024, 45, 'Returning series',
+                         '{\"episodeCount\":2}', ?1, ?1)",
+                [now],
+            )?;
+            let title_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_ids
+                   (title_id, source, external_id, kind, is_primary, confidence, season_offset,
+                    episode_offset, updated_at)
+                 VALUES (?1, 'tmdb', '901', 'tv', 1, 1.0, 0, 0, ?2)",
+                rusqlite::params![title_id, now],
+            )?;
+            let body = serde_json::json!({
+                "name": "Season 1",
+                "season_number": 1,
+                "episodes": [
+                    { "episode_number": 1, "season_number": 1, "name": "Pilot", "runtime": 45 },
+                    { "episode_number": 2, "season_number": 1, "name": "Second", "runtime": 45 }
+                ]
+            })
+            .to_string();
+            crate::db::cache::put(
+                conn,
+                &crate::db::cache::CacheRow {
+                    key: "tmdb:tv/901/season/1?language=en-US".to_string(),
+                    kind: "detail".to_string(),
+                    body,
+                    etag: None,
+                    last_modified: None,
+                    status: Some(200),
+                    fetched_at: now,
+                    expires_at: now + 86400,
+                },
+            )?;
+            Ok::<_, AppError>(())
+        })
+        .expect("seed series with a cached TMDB season");
+
+        let service = ExtensionService::new(db.clone());
+        service
+            .ensure_season_episodes(Some(&subject), 901, "series", 1)
+            .await;
+        let mut episodes = 0;
+        for _ in 0..100 {
+            episodes = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM episodes WHERE season_number = 1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(AppError::from)
+                })
+                .expect("episode count");
+            if episodes == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        crate::security::keyring::delete_tmdb_key_for_subject(&subject)
+            .expect("cleanup subject key");
+        assert_eq!(
+            episodes, 2,
+            "the subject's own key must drive the background season cache"
         );
     }
 

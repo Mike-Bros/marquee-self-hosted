@@ -57,6 +57,19 @@ impl TmdbClient {
         }
     }
 
+    /// Test only: the same client against a local stand-in server, so key
+    /// validation runs without the network.
+    #[cfg(test)]
+    pub fn with_base_url(&self, base_url: &str) -> AppResult<Self> {
+        Ok(Self {
+            http: self.http.clone(),
+            base_url: Url::parse(base_url)
+                .map_err(|_| AppError::internal("The TMDB base URL is invalid."))?,
+            credential: Arc::new(RwLock::new(self.credential())),
+            rate: Arc::clone(&self.rate),
+        })
+    }
+
     pub fn credential(&self) -> Option<Credential> {
         self.credential.read().ok().and_then(|guard| guard.clone())
     }

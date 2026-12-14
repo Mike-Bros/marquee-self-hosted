@@ -579,6 +579,7 @@ struct PollArgs {
 pub async fn browser_check_probe(
     state: &AppState,
     scope: Scope,
+    subject: &str,
     args: &Value,
 ) -> AppResult<BrowserCheckProbe> {
     let object = args
@@ -598,7 +599,12 @@ pub async fn browser_check_probe(
     };
     let plan = state
         .extensions
-        .plan_scoped(std::sync::Arc::clone(&state.pstream_proxy), scope, input)
+        .plan_scoped(
+            std::sync::Arc::clone(&state.pstream_proxy),
+            scope,
+            subject,
+            input,
+        )
         .await?;
     let source_name = source_name_from_label(&plan.license_label, &plan.source_name);
     let not_required = BrowserCheckProbe {

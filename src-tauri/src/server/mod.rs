@@ -438,7 +438,7 @@ mod tests {
     /// Tests use it only for paths that validate before any network call, so
     /// the value is never sent anywhere.
     fn build_test_server_with_key(name: &str, tmdb_key: Option<&str>) -> TestServer {
-        build_test_server_inner(name, tmdb_key, None)
+        build_test_server_inner(name, tmdb_key, None, None)
     }
 
     /// A server whose Stremio service answers through a mock upstream, so
@@ -454,13 +454,21 @@ mod tests {
                 as std::sync::Arc<
                     dyn crate::stremio::service::StremioUpstream,
                 >),
+            None,
         )
+    }
+
+    /// A server whose TMDB service answers through a local stand-in, so key
+    /// validation runs end to end without the network.
+    fn build_test_server_with_tmdb(name: &str, tmdb_base_url: &str) -> TestServer {
+        build_test_server_inner(name, None, None, Some(tmdb_base_url))
     }
 
     fn build_test_server_inner(
         name: &str,
         tmdb_key: Option<&str>,
         stremio_upstream: Option<std::sync::Arc<dyn crate::stremio::service::StremioUpstream>>,
+        tmdb_base_url: Option<&str>,
     ) -> TestServer {
         let root = std::env::temp_dir().join(format!(
             "marquee-self-hosted-test-{name}-{}",
@@ -486,6 +494,12 @@ mod tests {
             app_state.tmdb.set_credential(
                 crate::security::keyring::Credential::from_key(key).expect("test credential"),
             );
+        }
+        if let Some(base_url) = tmdb_base_url {
+            app_state.tmdb = app_state
+                .tmdb
+                .with_base_url(base_url)
+                .expect("tmdb test base url");
         }
         let app = Arc::new(app_state);
         let state = ServerState {
@@ -2004,12 +2018,58 @@ mod tests {
         format!(r#"{{"command":"{command}","args":{args}}}"#)
     }
 
+    struct TmdbMock {
+        base_url: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TmdbMock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// A local stand-in for the TMDB API that answers every request with one
+    /// status and a JSON body. The URL keeps the /3/ base path the real client
+    /// expects, so key validation runs end to end without the network.
+    async fn tmdb_mock(status: u16) -> TmdbMock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind tmdb mock");
+        let address = listener.local_addr().expect("tmdb mock address");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    let body = "{\"images\":{}}";
+                    let reason = if status == 200 { "OK" } else { "Unauthorized" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        TmdbMock {
+            base_url: format!("http://{address}/3/"),
+            task,
+        }
+    }
+
     #[tokio::test]
     async fn tmdb_key_set_and_clear_are_subject_scoped_and_never_return_the_value() {
         ensure_secret_store();
         let _guard = TMDB_KEY_LOCK.lock().await;
         let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-key"]);
-        let server = build_test_server("tmdb-key-round-trip");
+        let mock = tmdb_mock(200).await;
+        let server = build_test_server_with_tmdb("tmdb-key-round-trip", &mock.base_url);
         let _alice = claim_tenant(&server, "alice-tmdb-key");
         const DUMMY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -2076,7 +2136,8 @@ mod tests {
         ensure_secret_store();
         let _guard = TMDB_KEY_LOCK.lock().await;
         let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-iso", "bob-tmdb-iso"]);
-        let server = build_test_server("tmdb-key-isolation");
+        let mock = tmdb_mock(200).await;
+        let server = build_test_server_with_tmdb("tmdb-key-isolation", &mock.base_url);
         let alice = claim_tenant(&server, "alice-tmdb-iso");
         let bob = claim_tenant(&server, "bob-tmdb-iso");
         assert_ne!(alice, bob);
@@ -2118,6 +2179,40 @@ mod tests {
         .await;
         assert_eq!(boot["tmdbKeyPresent"], serde_json::json!(true));
         assert!(!boot.to_string().contains(DUMMY));
+    }
+
+    #[tokio::test]
+    async fn tmdb_set_key_refuses_a_key_tmdb_rejects_and_stores_nothing() {
+        ensure_secret_store();
+        let _guard = TMDB_KEY_LOCK.lock().await;
+        let _cleanup = SubjectKeyCleanup(vec!["alice-tmdb-rejected"]);
+        let mock = tmdb_mock(401).await;
+        let server = build_test_server_with_tmdb("tmdb-key-rejected", &mock.base_url);
+        let _alice = claim_tenant(&server, "alice-tmdb-rejected");
+        const DUMMY: &str = "0123456789abcdef0123456789abcdef";
+
+        let (status, value) = invoke_json(
+            &server,
+            "alice-tmdb-rejected",
+            &tmdb_command("tmdb_set_key", &format!(r#"{{"key":"{DUMMY}"}}"#)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected body: {value}"
+        );
+        assert_eq!(value["code"], serde_json::json!("TMDB_401"));
+        assert!(
+            !value.to_string().contains(DUMMY),
+            "the key came back: {value}"
+        );
+        assert_eq!(
+            crate::security::keyring::read_tmdb_key_for_subject("alice-tmdb-rejected")
+                .expect("read"),
+            None,
+            "a rejected key must not be stored"
+        );
     }
 
     #[tokio::test]
