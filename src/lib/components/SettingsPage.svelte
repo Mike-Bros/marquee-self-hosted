@@ -32,6 +32,7 @@
   import { getAppInfo, hasBackend, isTauri, isWebBackend, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
+  import { clearKeyMessage, saveKeyMessage } from "../tmdb-key-copy";
   import {
     UPDATE_FEED_MISSING,
     describeFeedProbe,
@@ -264,9 +265,7 @@
       const result = await tmdbSetKey(candidate);
       keyInput = "";
       app.applyKeyResult(result);
-      keyMessage = result.demoMode
-        ? "The key was saved, but TMDB is not usable yet. Check the key and try Test."
-        : "Key saved. Live data is now on.";
+      keyMessage = saveKeyMessage(result);
       keyTone = result.demoMode ? "error" : "success";
     } catch (error) {
       keyMessage = describeApiError(error);
@@ -301,7 +300,7 @@
       const result = await tmdbClearKey();
       keyInput = "";
       app.applyKeyResult(result);
-      keyMessage = "Key cleared. Using the demo catalogue.";
+      keyMessage = clearKeyMessage(result);
       keyTone = "info";
     } catch (error) {
       keyMessage = describeApiError(error);

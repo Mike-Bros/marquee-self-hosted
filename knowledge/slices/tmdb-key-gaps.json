@@ -1,0 +1,45 @@
+{
+  "claim": {
+    "check": "occurrences:## Fix",
+    "confidence": "proven",
+    "key": "tmdb.key.gaps",
+    "object_text": "4",
+    "predicate": "count",
+    "source": "docs/TMDB-KEY-GAP-FIXES.md",
+    "subject": "TMDB key gap fixes",
+    "unit": "recorded fixes",
+    "value": 4
+  },
+  "cluster": "Cluster Verification and gates",
+  "evidence": "Full gates passed on Windows: cargo fmt check, clippy with warnings as errors, 690 tests passed with 3 ignored, pnpm check, 9 frontend tests passed, pnpm build. Limit: the Windows secret store keeps its inherited ACL and the Unix permission test runs only on Unix.",
+  "id": "tmdb-key-gaps",
+  "schema": "marquee-slice-claim/v1",
+  "source": "TMDB key gap fix session, 2026-12-13; owner approval to fix functional gaps",
+  "summary": "Four TMDB key gaps fixed: subject-scoped season cache, validated Save, honest clear copy, owner-only secret store permissions on Unix with an inherited Windows ACL.",
+  "tags": [
+    "sibling",
+    "security",
+    "tmdb",
+    "verification"
+  ],
+  "title": "Marquee Self-Hosted TMDB key gap fixes",
+  "vault": {
+    "body_file": "knowledge/slices/tmdb-key-gaps.body.md",
+    "body_sha256": "8853840404b09ecc07f0053f483c6f99cf469d972c6faf8fe516bc8dde8fbde0",
+    "claim_manifest": "knowledge/slices/tmdb-key-gaps.json",
+    "cluster": "Cluster Verification and gates",
+    "command": "powershell -NoProfile -ExecutionPolicy Bypass -File '.opencode/skills/marquee-selfhosted-orientation/vault-note.ps1' -NoteId 'marquee-selfhosted-tmdb-key-gaps' -Title 'Marquee Self-Hosted TMDB key gap fixes' -Tags 'sibling,security,tmdb,verification' -Summary 'Four TMDB key gaps fixed: subject-scoped season cache, validated Save, honest clear copy, owner-only secret store permissions on Unix with an inherited Windows ACL.' -Source 'TMDB key gap fix session, 2026-12-13; owner approval to fix functional gaps' -Evidence 'Full gates passed on Windows: cargo fmt check, clippy with warnings as errors, 690 tests passed with 3 ignored, pnpm check, 9 frontend tests passed, pnpm build. Limit: the Windows secret store keeps its inherited ACL and the Unix permission test runs only on Unix.' -Cluster 'Cluster Verification and gates' -BodyFile 'knowledge/slices/tmdb-key-gaps.body.md' -ClaimManifest 'knowledge/slices/tmdb-key-gaps.json'",
+    "evidence": "Full gates passed on Windows: cargo fmt check, clippy with warnings as errors, 690 tests passed with 3 ignored, pnpm check, 9 frontend tests passed, pnpm build. Limit: the Windows secret store keeps its inherited ACL and the Unix permission test runs only on Unix.",
+    "note_id": "marquee-selfhosted-tmdb-key-gaps",
+    "project_folder": "Marquee Self-Hosted Project",
+    "source": "TMDB key gap fix session, 2026-12-13; owner approval to fix functional gaps",
+    "summary": "Four TMDB key gaps fixed: subject-scoped season cache, validated Save, honest clear copy, owner-only secret store permissions on Unix with an inherited Windows ACL.",
+    "tags": [
+      "sibling",
+      "security",
+      "tmdb",
+      "verification"
+    ],
+    "title": "Marquee Self-Hosted TMDB key gap fixes"
+  }
+}

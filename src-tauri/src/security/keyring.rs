@@ -60,8 +60,38 @@ fn write_map_unlocked(map: &BTreeMap<String, String>) -> AppResult<()> {
     }
     let raw = serde_json::to_string(map).map_err(|_| AppError::keyring_unavailable())?;
     let temp_path = path.with_extension("json.tmp");
-    std::fs::write(&temp_path, raw).map_err(|_| AppError::keyring_unavailable())?;
+    write_atomic_temp(&temp_path, &raw).map_err(|_| AppError::keyring_unavailable())?;
     std::fs::rename(&temp_path, &path).map_err(|_| AppError::keyring_unavailable())
+}
+
+/// Write the staging file that the atomic rename replaces the store with.
+/// On Unix the staging file is created owner read-write only (0o600), and an
+/// interrupted earlier write's wider staging file is narrowed before the new
+/// bytes go in, so the encrypted store never has group or other access. On
+/// Windows the standard library has no ACL control: the file keeps the ACL it
+/// inherits from the deployment data directory under the user profile, which
+/// is normally restricted to the signed-in user. Encryption at rest is
+/// unchanged on both platforms.
+fn write_atomic_temp(path: &std::path::Path, raw: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        // mode() only applies when the file is created, so enforce it on a
+        // staging file that a previous interrupted write left behind.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(raw.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, raw)
+    }
 }
 
 fn read_entry(user: &str) -> AppResult<Option<String>> {
@@ -548,5 +578,29 @@ mod tests {
             !raw.contains(secret),
             "the encrypted store must not hold a plaintext manifest address"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_store_file_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("marquee-keyring-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        init_secret_store_path(dir.join("marquee-secret-store.json"));
+        write_media_server_token_scoped(
+            77,
+            "jellyfin",
+            &format!("jf_mode_{}", std::process::id()),
+            "mode-token-value",
+        )
+        .expect("write");
+
+        let mode = std::fs::metadata(store_path())
+            .expect("store metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the encrypted store must be owner only");
     }
 }
