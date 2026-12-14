@@ -74,7 +74,7 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         "bootstrap" => to_value(bootstrap(state, scope, &subject).await?),
         "settings_get" => to_value(settings_get(state, scope).await?),
         "settings_update" => to_value(settings_update(state, scope, &args).await?),
-        "tmdb_set_key" => to_value(tmdb_set_key(&subject, &args).await?),
+        "tmdb_set_key" => to_value(tmdb_set_key(state, &subject, &args).await?),
         "tmdb_test_key" => to_value(tmdb_test_key(state, &subject, &args).await?),
         "tmdb_clear_key" => to_value(tmdb_clear_key(state, &subject, &args).await?),
         "library_list" => to_value(library_list(state, scope, &args).await?),
@@ -106,12 +106,12 @@ pub async fn dispatch(state: &AppState, subject: &str, request: InvokeRequest) -
         // The bundled frontend calls extension_progress. Both names reach the
         // same tenant-bound handler; the _set name stays for compatibility.
         "extension_progress" | "extension_progress_set" => {
-            to_value(extension_progress_set(state, scope, &args).await?)
+            to_value(extension_progress_set(state, scope, &subject, &args).await?)
         }
         "aether_pack_import" => to_value(aether_pack_import(state, scope, &args).await?),
-        "browser_check_probe" => {
-            to_value(browser_check_dispatch::browser_check_probe(state, scope, &args).await?)
-        }
+        "browser_check_probe" => to_value(
+            browser_check_dispatch::browser_check_probe(state, scope, &subject, &args).await?,
+        ),
         "browser_check_open" => {
             to_value(browser_check_dispatch::browser_check_open(state, scope, &args).await?)
         }
@@ -295,22 +295,26 @@ struct TmdbTestKeyArgs {
 #[serde(deny_unknown_fields)]
 struct TmdbClearKeyArgs {}
 
-/// Save the caller's own TMDB key in the encrypted server store. The value is
-/// validated and written, and is never echoed, logged or placed in a response.
-/// The caller's subject names the store entry, so no other subject reads it.
-async fn tmdb_set_key(subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
+/// Save the caller's own TMDB key in the encrypted server store. The key is
+/// checked against TMDB exactly as Test does before anything is written, so a
+/// shape-valid but rejected key is never stored. The value is never echoed,
+/// logged or placed in a response, and the caller's subject names the store
+/// entry, so no other subject reads it.
+async fn tmdb_set_key(state: &AppState, subject: &str, args: &Value) -> AppResult<TmdbKeyResult> {
     let input: TmdbSetKeyArgs = strict_input(args)?;
     let credential = Credential::from_key(&input.key)?;
-    let kind = credential.kind();
+    let tmdb = state.tmdb_for(subject)?;
+    check_tmdb_key(&tmdb, credential.clone()).await?;
     let secret = credential.secret().to_string();
     let owner = subject.to_string();
     tokio::task::spawn_blocking(move || write_tmdb_key_for_subject(&owner, &secret))
         .await
         .map_err(|_| AppError::keyring_unavailable())??;
+    let saved = state.tmdb_for(subject)?;
     Ok(TmdbKeyResult {
-        key_present: true,
-        key_kind: kind.as_str().to_string(),
-        demo_mode: false,
+        key_present: saved.has_key(),
+        key_kind: saved.key_kind().as_str().to_string(),
+        demo_mode: !saved.has_key(),
     })
 }
 
@@ -321,18 +325,34 @@ async fn tmdb_test_key(state: &AppState, subject: &str, args: &Value) -> AppResu
     let input: TmdbTestKeyArgs = strict_input(args)?;
     let provided = input.key.filter(|value| !value.trim().is_empty());
     let tmdb = state.tmdb_for(subject)?;
-    let tmdb = match provided.as_deref() {
-        Some(value) => tmdb.with_credential(Some(Credential::from_key(value)?)),
-        None => tmdb,
+    let (kind, checked) = match provided.as_deref() {
+        Some(value) => {
+            let credential = Credential::from_key(value)?;
+            let kind = credential.kind();
+            let checked = check_tmdb_key(&tmdb, credential).await?;
+            (kind, checked)
+        }
+        None => {
+            let kind = tmdb.key_kind();
+            let checked = tmdb.test_key(None).await?;
+            (kind, checked)
+        }
     };
-    let kind = tmdb.key_kind();
-    let checked = tmdb.test_key(None).await?;
     Ok(TmdbTestResult {
         ok: true,
         key_kind: kind.as_str().to_string(),
         message: "TMDB accepted the key.".to_string(),
         checked_at: checked.fetched_at,
     })
+}
+
+/// One live TMDB check for both Test and Save. The credential is only used for
+/// the request; nothing is stored here and the key never appears in a result.
+async fn check_tmdb_key(
+    tmdb: &crate::tmdb::service::TmdbService,
+    credential: Credential,
+) -> AppResult<crate::tmdb::service::Fetched<()>> {
+    tmdb.with_credential(Some(credential)).test_key(None).await
 }
 
 /// Clear only the caller's own stored key. A deployment default, when one is
@@ -1127,7 +1147,12 @@ async fn extension_plan(
     let input: PstreamPlanInput = required_input(args, "input")?;
     let mut plan = state
         .extensions
-        .plan_scoped(std::sync::Arc::clone(&state.pstream_proxy), scope, input)
+        .plan_scoped(
+            std::sync::Arc::clone(&state.pstream_proxy),
+            scope,
+            subject,
+            input,
+        )
         .await?;
     state.native.prepare_plan(subject, &mut plan)?;
     Ok(plan)
@@ -1423,10 +1448,14 @@ async fn extension_verify(
 async fn extension_progress_set(
     state: &AppState,
     scope: Scope,
+    subject: &str,
     args: &Value,
 ) -> AppResult<ProgressSummary> {
     let input: ExtensionProgressArgs = strict_input(args)?;
-    state.extensions.progress_scoped(scope, input.input).await
+    state
+        .extensions
+        .progress_scoped(scope, subject, input.input)
+        .await
 }
 
 /// Import an Aether pack from a validated https URL. The owner role is read

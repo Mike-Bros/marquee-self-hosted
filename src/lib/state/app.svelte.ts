@@ -29,6 +29,7 @@ import {
 } from "../api";
 import { catalogue } from "../data/catalogue.svelte";
 import { isWebBackend } from "../ipc";
+import { keyResultAnnouncement } from "../tmdb-key-copy";
 import { demoProfile, episodeKey, resumeSeeds } from "../data/demo";
 import {
   clearPlaybackProgress,
@@ -508,11 +509,7 @@ class AppStore {
     this.catalogueEpoch += 1;
     catalogue.reset();
     void catalogue.load(true);
-    this.announce(
-      result.keyPresent
-        ? "TMDB key saved. Live data is on."
-        : "TMDB key cleared. Using the demo catalogue.",
-    );
+    this.announce(keyResultAnnouncement(result));
   }
 
   useDemoCatalogue(): void {
