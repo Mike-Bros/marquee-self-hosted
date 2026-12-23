@@ -11,6 +11,7 @@ pub mod stremio;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, Request, State};
@@ -23,9 +24,11 @@ use crate::db::scoped;
 use crate::error::{AppError, ErrorCode};
 use crate::ext::aether::MAX_PACK_BYTES;
 use crate::ext::package::MAX_ARCHIVE_BYTES;
+use crate::profiling::{self, Profiler};
 use crate::state::AppState;
 use dispatch::InvokeRequest;
 use front_proxy::{require_front_proxy, FrontProxyConfig, RemoteUser};
+use tracing::Instrument;
 
 /// A JSON command body is small. The bounded upload route is the only place a
 /// large package body is accepted, so the invoke limit stays modest while the
@@ -68,8 +71,22 @@ pub struct ServerState {
 }
 
 pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
-    let protected = Router::new()
+    router_with_profiling(state, front_proxy, None)
+}
+
+/// The router with an optional profiler. Without one the request path is the
+/// same as before profiling existed: no extra layer, and `/api/metrics`
+/// answers not found. With one, the profiling layer sits inside the front
+/// proxy check, so only authenticated requests are timed and only the owner
+/// can read the metrics.
+pub fn router_with_profiling(
+    state: ServerState,
+    front_proxy: FrontProxyConfig,
+    profiler: Option<Arc<Profiler>>,
+) -> Router {
+    let mut protected = Router::new()
         .route("/api/invoke", post(invoke_handler))
+        .route("/api/metrics", get(metrics_handler))
         .route(
             "/api/extensions/upload/{kind}",
             post(extension_upload_handler),
@@ -93,11 +110,17 @@ pub fn router(state: ServerState, front_proxy: FrontProxyConfig) -> Router {
             "/extension-stream/{entry_id}",
             any(extension_stream_handler),
         )
-        .fallback(any(static_handler))
-        .layer(axum::middleware::from_fn_with_state(
-            front_proxy,
-            require_front_proxy,
+        .fallback(any(static_handler));
+    if let Some(profiler) = profiler {
+        protected = protected.layer(axum::middleware::from_fn_with_state(
+            profiler,
+            profiling::http::track,
         ));
+    }
+    let protected = protected.layer(axum::middleware::from_fn_with_state(
+        front_proxy,
+        require_front_proxy,
+    ));
     // The loopback input route is intentionally outside the front proxy
     // middleware: mpv cannot send Remote-User proof. It fails closed unless the
     // peer is loopback and the per-session token matches.
@@ -138,6 +161,7 @@ pub(super) fn error_response(error: AppError) -> Response {
 async fn invoke_handler(
     State(state): State<Arc<ServerState>>,
     Extension(subject): Extension<RemoteUser>,
+    profiler: Option<Extension<Arc<Profiler>>>,
     request: Request,
 ) -> Response {
     let bytes = match axum::body::to_bytes(request.into_body(), INVOKE_BODY_LIMIT).await {
@@ -159,8 +183,62 @@ async fn invoke_handler(
     if parsed.command.trim().is_empty() {
         return error_response(AppError::validation("A command name is required."));
     }
-    match dispatch::dispatch(&state.app, &subject.0, parsed).await {
+    let Some(Extension(profiler)) = profiler else {
+        return match dispatch::dispatch(&state.app, &subject.0, parsed).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => error_response(error),
+        };
+    };
+    let command = parsed.command.clone();
+    let started = Instant::now();
+    let result = dispatch::dispatch(&state.app, &subject.0, parsed)
+        .instrument(tracing::debug_span!("invoke", command = %command))
+        .await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(error) => error.code.as_str(),
+    };
+    // An unknown name answers NOT_IMPLEMENTED. Folding those into one label
+    // keeps a caller from filling the series cap with made-up commands.
+    let label = if matches!(&result, Err(error) if error.code == ErrorCode::NotImplemented) {
+        "unknown"
+    } else {
+        command.as_str()
+    };
+    profiler.registry.observe(
+        &profiling::registry::INVOKE_DURATION,
+        &[("command", label), ("outcome", outcome)],
+        started.elapsed().as_secs_f64(),
+    );
+    match result {
         Ok(value) => Json(value).into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+/// Owner-only Prometheus text. It answers not found when profiling is off,
+/// for an unknown subject and for anyone but the owner, so the route reveals
+/// nothing to a member. The owner comes from users.role, never a header.
+async fn metrics_handler(
+    State(state): State<Arc<ServerState>>,
+    Extension(subject): Extension<RemoteUser>,
+    profiler: Option<Extension<Arc<Profiler>>>,
+) -> Response {
+    let Some(Extension(profiler)) = profiler else {
+        return error_response(AppError::not_found("That file was not found."));
+    };
+    let subject = subject.0;
+    let owner = state
+        .app
+        .db
+        .run(move |conn| match scoped::resolve(conn, &subject)? {
+            Some(scope) => scoped::user_is_owner(conn, scope),
+            None => Ok(false),
+        })
+        .await;
+    match owner {
+        Ok(true) => profiling::http::metrics_response(&profiler),
+        Ok(false) => error_response(AppError::not_found("That file was not found.")),
         Err(error) => error_response(error),
     }
 }
@@ -5197,5 +5275,187 @@ mod tests {
         let (status, value) = invoke_json(&server, "alice", &wrong).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {value}");
         assert_eq!(value["code"], serde_json::json!("VALIDATION"));
+    }
+
+    fn profiled(server: &mut TestServer, server_timing: bool) -> Arc<Profiler> {
+        let profiler = Arc::new(Profiler::new(crate::profiling::ProfilingConfig {
+            server_timing,
+            resource_log: None,
+            metrics_bind: None,
+        }));
+        server.router = router_with_profiling(
+            ServerState {
+                app: Arc::clone(&server.app),
+                dist_dir: server.root.join("dist"),
+            },
+            FrontProxyConfig::from_secret(Some(TEST_PROOF.to_string())),
+            Some(Arc::clone(&profiler)),
+        );
+        profiler
+    }
+
+    async fn metrics_as(server: &TestServer, subject: &str) -> (StatusCode, String) {
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed_as(
+                subject,
+                HttpRequest::builder().uri("/api/metrics"),
+            ))
+            .await
+            .expect("response");
+        let status = response.status();
+        (status, body_text(response).await)
+    }
+
+    const SETTINGS_GET: &str = r#"{"command":"settings_get","args":{}}"#;
+
+    #[tokio::test]
+    async fn metrics_route_is_not_found_when_profiling_is_off() {
+        let server = build_test_server("metrics-off");
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = metrics_as(&server, "alice").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("marquee_"), "unexpected body: {body}");
+    }
+
+    #[tokio::test]
+    async fn metrics_route_answers_only_the_owner() {
+        let mut server = build_test_server("metrics-owner");
+        profiled(&mut server, false);
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = invoke_json(&server, "bob", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = metrics_as(&server, "bob").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = metrics_as(&server, "carol").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let carol_exists = server
+            .app
+            .db
+            .with_conn(|conn| crate::db::scoped::resolve(conn, "carol"))
+            .expect("resolve");
+        assert!(
+            carol_exists.is_none(),
+            "a metrics read must not claim a user"
+        );
+
+        let response = server
+            .router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/metrics")
+                    .header(front_proxy::REMOTE_USER_HEADER, "alice")
+                    .body(TestBody::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, body) = metrics_as(&server, "alice").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(
+            "marquee_http_request_duration_seconds_count{route=\"/api/invoke\",method=\"POST\",status=\"2xx\"} 2"
+        ));
+        assert!(body.contains(
+            "marquee_invoke_duration_seconds_count{command=\"settings_get\",outcome=\"ok\"} 2"
+        ));
+        assert!(body.contains("route=\"/api/metrics\""));
+        assert!(!body.contains("alice") && !body.contains("bob") && !body.contains("carol"));
+    }
+
+    #[tokio::test]
+    async fn profiling_labels_static_files_and_counts_their_bytes() {
+        let mut server = build_test_server("metrics-static");
+        profiled(&mut server, false);
+        let (status, _) = invoke_json(&server, "alice", SETTINGS_GET).await;
+        assert_eq!(status, StatusCode::OK);
+        let response = server
+            .router
+            .clone()
+            .oneshot(authed(HttpRequest::builder().uri("/assets/app.js")))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .expect("length"),
+            "15"
+        );
+        assert_eq!(body_text(response).await, "console.log(1);");
+        let (_, body) = metrics_as(&server, "alice").await;
+        assert!(
+            body.contains("marquee_http_response_bytes_total{route=\"static\"} 15\n"),
+            "unexpected metrics: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_commands_fold_into_one_label() {
+        let mut server = build_test_server("metrics-unknown");
+        profiled(&mut server, false);
+        for name in ["made_up_one", "made_up_two"] {
+            let payload = format!(r#"{{"command":"{name}","args":{{}}}}"#);
+            let (status, _) = invoke_json(&server, "alice", &payload).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        let (_, body) = metrics_as(&server, "alice").await;
+        assert!(body.contains(
+            "marquee_invoke_duration_seconds_count{command=\"unknown\",outcome=\"NOT_IMPLEMENTED\"} 2"
+        ));
+        assert!(!body.contains("made_up"));
+    }
+
+    #[tokio::test]
+    async fn server_timing_is_sent_only_when_asked_for() {
+        let mut server = build_test_server("metrics-timing");
+        let plain = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        assert!(plain
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .is_none());
+
+        profiled(&mut server, false);
+        let metrics_only = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        assert!(metrics_only
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .is_none());
+
+        // Database timings come from the process-wide recorder, as in the
+        // server binary. Installing it here only adds recording to other tests.
+        crate::profiling::install(profiled(&mut server, true));
+        let timed = server
+            .router
+            .clone()
+            .oneshot(invoke_request(SETTINGS_GET))
+            .await
+            .expect("response");
+        let value = timed
+            .headers()
+            .get(profiling::http::SERVER_TIMING_HEADER)
+            .expect("server timing")
+            .to_str()
+            .expect("text")
+            .to_string();
+        assert!(value.starts_with("db;dur="), "unexpected header: {value}");
+        assert!(value.contains("total;dur="), "unexpected header: {value}");
     }
 }
