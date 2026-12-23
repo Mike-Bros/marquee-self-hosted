@@ -159,6 +159,7 @@ src-tauri/src/
   proxy.rs       media server proxy core
   image_cache.rs artwork fetch, resize, WebP, prune and stats
   media_server_url.rs  media server origin rules
+  profiling/     opt-in metrics registry, middleware and process sampling
   security/      encrypted secret store
   storage_crypto.rs    secret encryption
   error.rs       typed envelope and diagnostics ids
@@ -231,4 +232,5 @@ in [CHANGELOG.md](CHANGELOG.md) and the release record is in
 - [Identity and trust](docs/IDENTITY-TRUST.md): the trust boundary.
 - [Per-user scoping](docs/PER-USER-SCOPING.md): the tenant base.
 - [Container packaging](docs/CONTAINER-PACKAGING.md): image, volume and proxy.
+- [Profiling](docs/PROFILING.md): the opt-in metrics mode for hosts.
 - [Source and release](docs/SOURCE-AND-RELEASE.md): where the source lives.

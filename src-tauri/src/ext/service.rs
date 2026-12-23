@@ -1084,6 +1084,7 @@ impl ExtensionService {
         };
 
         let id = extension_id.clone();
+        let queued = crate::profiling::timer();
         let permit = self
             .calls
             .acquire()
@@ -1091,10 +1092,21 @@ impl ExtensionService {
             .map_err(|_| AppError::internal("The extension host is unavailable."))?;
         let lock = self.extension_lock(scope, &id).await;
         let _guard = lock.lock().await;
+        if let Some(queued) = queued {
+            crate::profiling::observe(
+                &crate::profiling::registry::EXTENSION_WAIT,
+                &[("extension", id.as_str()), ("op", op.as_str())],
+                queued.elapsed().as_secs_f64(),
+            );
+        }
+        let started = crate::profiling::timer();
         let db = self.db.clone();
         let result = tokio::task::spawn_blocking(move || run_blocking(&db, scope, &id, op, args))
             .await
             .map_err(|_| AppError::internal("The extension worker stopped unexpectedly."));
+        if let Some(started) = started {
+            crate::profiling::note(crate::profiling::Phase::Extension, started.elapsed());
+        }
         drop(permit);
         result?
     }
