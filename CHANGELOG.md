@@ -9,6 +9,12 @@ matches `package.json` and `src-tauri/Cargo.toml`.
 
 - CI workflow for the Rust and frontend gates on pushes and pull requests to
   `main` and `staging`.
+- Opt-in profiling mode for hosts, off by default. `MARQUEE_PROFILING=1`
+  records request, command, database, extension, upstream and cache timings
+  in memory and serves them as Prometheus text on the owner-only
+  `/api/metrics` route, with optional Server-Timing headers, a periodic
+  resource log line and a metrics-only listener. See
+  [Profiling](docs/PROFILING.md).
 
 ### Fixed
 
