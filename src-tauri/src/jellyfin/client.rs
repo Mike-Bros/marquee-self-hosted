@@ -45,16 +45,24 @@ impl ClientIdentity {
 
     /// The `Authorization` value Jellyfin documents. `X-Emby-Token` is a legacy
     /// form that a server can refuse with `EnableLegacyAuthorization` off.
-    pub fn authorization(&self, token: Option<&str>) -> String {
+    /// Jellyfin reads the `Token` field without percent-decoding it, so the
+    /// token is sent exactly as stored. A token with any other character is
+    /// refused rather than escaped, so a header value can never gain a quote,
+    /// a comma, a field or a line break.
+    pub fn authorization(&self, token: Option<&str>) -> AppResult<String> {
         let mut value = format!(
             "MediaBrowser Client=\"Marquee\", Device=\"Marquee Self-Hosted\", DeviceId=\"{}\", Version=\"{}\"",
             self.device_id, self.version
         );
         if let Some(token) = token {
-            let token: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+            if !is_header_safe_token(token) {
+                return Err(AppError::media_server_invalid(
+                    "The stored Jellyfin token has characters Marquee cannot send. Connect the server again.",
+                ));
+            }
             value.push_str(&format!(", Token=\"{token}\""));
         }
-        value
+        Ok(value)
     }
 
     #[cfg(test)]
@@ -64,6 +72,16 @@ impl ClientIdentity {
             device_id: TEST_DEVICE_ID.to_string(),
         }
     }
+}
+
+/// Jellyfin tokens are hex, and base64 characters are the most a token can
+/// reasonably carry. Those pass unchanged. Anything else is refused, because
+/// escaping it would need a decoder on the server side that Jellyfin lacks.
+fn is_header_safe_token(token: &str) -> bool {
+    token.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+    })
 }
 
 #[cfg(test)]
@@ -230,7 +248,7 @@ pub struct JellyfinClient {
 
 impl JellyfinClient {
     pub fn new(base_url: Url, identity: &ClientIdentity) -> AppResult<Self> {
-        let http = Client::builder()
+        let http = crate::outbound::media_server(&base_url)?
             .user_agent(format!("Marquee/{}", identity.version))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
@@ -313,7 +331,7 @@ impl JellyfinClient {
             .http
             .request(Method::POST, url)
             .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, self.identity.authorization(None))
+            .header(AUTHORIZATION, self.identity.authorization(None)?)
             .send()
             .await
             .map_err(network_error)?;
@@ -353,7 +371,7 @@ impl JellyfinClient {
             .http
             .request(Method::GET, url)
             .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, self.identity.authorization(None))
+            .header(AUTHORIZATION, self.identity.authorization(None)?)
             .send()
             .await
             .map_err(network_error)?;
@@ -755,7 +773,7 @@ impl JellyfinClient {
         if let Some(accept) = accept {
             request = request.header(ACCEPT, accept);
         }
-        request = request.header(AUTHORIZATION, self.identity.authorization(token));
+        request = request.header(AUTHORIZATION, self.identity.authorization(token)?);
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -939,7 +957,9 @@ fn safe_segment<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
 }
 
 fn network_error(error: reqwest::Error) -> AppError {
-    if error.is_timeout() {
+    if let Some(refused) = crate::outbound::refusal(&error) {
+        refused
+    } else if error.is_timeout() {
         AppError::media_server_unreachable("The Jellyfin server did not answer in time.")
     } else if error.is_connect() {
         AppError::media_server_unreachable(
@@ -1139,8 +1159,39 @@ mod tests {
 
     #[test]
     fn a_token_cannot_break_out_of_the_authorization_header() {
-        let value = ClientIdentity::for_test().authorization(Some("a\", DeviceId=\"x"));
-        assert_eq!(value.matches("DeviceId=\"").count(), 1);
+        let identity = ClientIdentity::for_test();
+        for token in [
+            "a\", DeviceId=\"x",
+            "abc\r\nX-Injected: 1",
+            "abc\ndef",
+            "abc,def",
+            "abc\"def",
+            "abc def",
+            "abc\u{7f}def",
+        ] {
+            assert!(
+                identity.authorization(Some(token)).is_err(),
+                "{token:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hex_token_is_sent_unchanged() {
+        let identity = ClientIdentity::for_test();
+        let hex = "0123456789abcdef0123456789ABCDEF";
+        let value = identity.authorization(Some(hex)).expect("hex token");
+        assert!(value.ends_with(&format!(", Token=\"{hex}\"")), "{value}");
+        let base64ish = "ab+cd/ef==";
+        let value = identity
+            .authorization(Some(base64ish))
+            .expect("base64 token");
+        assert!(
+            value.ends_with(&format!(", Token=\"{base64ish}\"")),
+            "{value}"
+        );
+        let none = identity.authorization(None).expect("no token");
+        assert!(!none.contains("Token="), "{none}");
     }
 
     fn query_param(query: &str, name: &str) -> Option<String> {

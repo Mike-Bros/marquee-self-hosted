@@ -1182,7 +1182,8 @@
               <div class="private-grant">
                 <p>
                   <b>{jellyfinHost}</b> is a private network address. Marquee
-                  will not contact it until you grant permission.
+                  will not contact it until you grant permission. The person who
+                  hosts this server must also have allowed it.
                 </p>
                 <label class="grant-check">
                   <input type="checkbox" bind:checked={jellyfinGrant} />
@@ -1487,7 +1488,8 @@
               <div class="private-grant">
                 <p>
                   <b>{plexHost}</b> is a private network address. Marquee will not
-                  contact it until you grant permission.
+                  contact it until you grant permission. The person who hosts
+                  this server must also have allowed it.
                 </p>
                 <label class="grant-check">
                   <input type="checkbox" bind:checked={plexGrant} />
