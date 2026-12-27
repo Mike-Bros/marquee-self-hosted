@@ -23,8 +23,20 @@ matches `package.json` and `src-tauri/Cargo.toml`.
 - Complete favicon, PWA and home-screen icon set for installable web use and
   home-screen launch.
 
+### Changed
+
+- Jellyfin sign-in starts with Quick Connect, so it works on servers that use
+  single sign-on, and falls back to a password when Quick Connect is off. See
+  [Media servers](docs/MEDIA-SERVER-WEB.md).
+- Jellyfin requests use the documented `Authorization` header instead of the
+  legacy `X-Emby-Token`.
+
 ### Fixed
 
+- Two Marquee installs or users connected to the same Jellyfin account no
+  longer sign each other out.
+- Connecting a Jellyfin account again replaces its token instead of failing and
+  leaving a revoked one behind.
 - Clippy 1.100 findings in the P-Stream proxy and Stremio resume filters.
 
 ## 0.1.0 - 2026-12-12
