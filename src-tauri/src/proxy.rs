@@ -7,7 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_RANGE, RANGE,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_RANGE, RANGE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +18,7 @@ use reqwest::Url;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{AppError, AppResult};
-use crate::jellyfin::client::{DEVICE_ID, TOKEN_HEADER as JELLYFIN_TOKEN_HEADER};
+use crate::jellyfin::client::ClientIdentity;
 use crate::plex::client::CLIENT_ID as PLEX_CLIENT_ID;
 use crate::plex::client::{
     plex_image_path_allowed, plex_media_path_allowed, plex_subtitle_path_allowed,
@@ -117,7 +117,11 @@ impl JellyfinTranscode {
 #[derive(Clone, Copy)]
 enum PlaylistScope<'a> {
     Plex(&'a str),
-    Jellyfin { session: &'a str, item_id: &'a str },
+    Jellyfin {
+        session: &'a str,
+        item_id: &'a str,
+        device_id: &'a str,
+    },
 }
 
 impl PlaylistScope<'_> {
@@ -126,9 +130,11 @@ impl PlaylistScope<'_> {
             Self::Plex(session) => {
                 plex_transcode_kind(path, query, Some(session)) == Some(PlexTranscodeKind::Child)
             }
-            Self::Jellyfin { session, item_id } => {
-                jellyfin_transcode_kind(path, query, session, item_id).is_some()
-            }
+            Self::Jellyfin {
+                session,
+                item_id,
+                device_id,
+            } => jellyfin_transcode_kind(path, query, session, item_id, device_id).is_some(),
         }
     }
 }
@@ -150,13 +156,6 @@ impl ProxyAuth {
         }
     }
 
-    fn token_header(self) -> &'static str {
-        match self {
-            Self::Jellyfin => JELLYFIN_TOKEN_HEADER,
-            Self::Plex => PLEX_TOKEN_HEADER,
-        }
-    }
-
     fn path_allowed(self, path: &str) -> bool {
         match self {
             Self::Jellyfin => jellyfin_path_allowed(path),
@@ -173,6 +172,7 @@ pub(crate) struct ProxyState {
     token: String,
     path_token: String,
     auth: ProxyAuth,
+    identity: ClientIdentity,
     base: Url,
     port: u16,
     client: reqwest::Client,
@@ -247,6 +247,7 @@ impl ProxySession {
         base_url: Url,
         token: String,
         auth: ProxyAuth,
+        identity: ClientIdentity,
         client: reqwest::Client,
     ) -> AppResult<Self> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -262,6 +263,7 @@ impl ProxySession {
             token,
             path_token: path_token.clone(),
             auth,
+            identity,
             base: base_url.clone(),
             port: address.port(),
             client,
@@ -302,6 +304,7 @@ impl ProxySession {
         base_url: Url,
         token: String,
         auth: ProxyAuth,
+        identity: ClientIdentity,
         client: reqwest::Client,
         server_id: &str,
     ) -> AppResult<Self> {
@@ -309,6 +312,7 @@ impl ProxySession {
             token,
             path_token: random_hex(TOKEN_BYTES)?,
             auth,
+            identity,
             base: base_url.clone(),
             port: 0,
             client,
@@ -418,6 +422,7 @@ impl ProxyManager {
         base_url: &str,
         token: &str,
         kind: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<String> {
         let auth = ProxyAuth::from_kind(kind)?;
         {
@@ -436,9 +441,14 @@ impl ProxyManager {
             AppError::media_playback_proxy("The media server address is not valid.")
         })?;
         let mut session = if self.loopback_enabled {
-            let mut session =
-                ProxySession::start(base.clone(), token.to_string(), auth, self.client.clone())
-                    .await?;
+            let mut session = ProxySession::start(
+                base.clone(),
+                token.to_string(),
+                auth,
+                identity.clone(),
+                self.client.clone(),
+            )
+            .await?;
             session.server_id = server_id.to_string();
             session
         } else {
@@ -446,6 +456,7 @@ impl ProxyManager {
                 base.clone(),
                 token.to_string(),
                 auth,
+                identity.clone(),
                 self.client.clone(),
                 server_id,
             )?
@@ -597,8 +608,11 @@ impl ProxyManager {
         base_url: &str,
         token: &str,
         kind: &str,
+        identity: &ClientIdentity,
     ) -> AppResult<(String, Arc<ProxyState>)> {
-        let base = self.ensure(server_id, base_url, token, kind).await?;
+        let base = self
+            .ensure(server_id, base_url, token, kind, identity)
+            .await?;
         let state = self
             .state_for(server_id)
             .ok_or_else(|| AppError::media_playback_proxy("The stream proxy is unavailable."))?;
@@ -684,7 +698,7 @@ pub(crate) async fn forward_media_request(
             }
         }
         if let Some(device) = query_param(query, "DeviceId") {
-            if device != DEVICE_ID {
+            if device != state.identity.device_id() {
                 return plain(
                     StatusCode::BAD_REQUEST,
                     "That Jellyfin device is not active.",
@@ -702,6 +716,7 @@ pub(crate) async fn forward_media_request(
                 .map(|session| PlaylistScope::Jellyfin {
                     session,
                     item_id: &scope.item_id,
+                    device_id: state.identity.device_id(),
                 })
         }),
     };
@@ -709,9 +724,12 @@ pub(crate) async fn forward_media_request(
         Some(PlaylistScope::Plex(session)) => {
             plex_transcode_kind(rest, query, Some(session)).map(TranscodeKind::from)
         }
-        Some(PlaylistScope::Jellyfin { session, item_id }) => {
-            jellyfin_transcode_kind(rest, query, session, item_id).map(TranscodeKind::from)
-        }
+        Some(PlaylistScope::Jellyfin {
+            session,
+            item_id,
+            device_id,
+        }) => jellyfin_transcode_kind(rest, query, session, item_id, device_id)
+            .map(TranscodeKind::from),
         None => None,
     };
     if !state.auth.path_allowed(rest) && transcode_kind.is_none() {
@@ -914,6 +932,7 @@ fn jellyfin_transcode_kind(
     query: Option<&str>,
     session: &str,
     item_id: &str,
+    device_id: &str,
 ) -> Option<JellyfinTranscodeKind> {
     let rest = path.trim_start_matches('/');
     let prefix = format!("Videos/{item_id}/");
@@ -927,14 +946,14 @@ fn jellyfin_transcode_kind(
         }
     }
     if let Some(found) = query_param(query, "DeviceId") {
-        if found != DEVICE_ID {
+        if found != device_id {
             return None;
         }
     }
     if tail == "master.m3u8" {
         for (name, expected) in [
             ("MediaSourceId", ""),
-            ("DeviceId", DEVICE_ID),
+            ("DeviceId", device_id),
             ("PlaySessionId", session),
             ("Container", "ts"),
             ("VideoCodec", "h264"),
@@ -1145,7 +1164,14 @@ fn relative_path_allowed(base: &Url, url: &Url, state: &ProxyState) -> bool {
             plex_transcode_kind(relative, url.query(), Some(&session)).is_some()
         }),
         ProxyAuth::Jellyfin => state.jellyfin_transcode().is_some_and(|scope| {
-            jellyfin_transcode_kind(relative, url.query(), &scope.session, &scope.item_id).is_some()
+            jellyfin_transcode_kind(
+                relative,
+                url.query(),
+                &scope.session,
+                &scope.item_id,
+                state.identity.device_id(),
+            )
+            .is_some()
         }),
     }
 }
@@ -1161,10 +1187,16 @@ async fn send_upstream(
     let mut request = state
         .client
         .request(method, url.clone())
-        .header(state.auth.token_header(), &state.token)
         .header(ACCEPT_ENCODING, "identity");
+    if state.auth == ProxyAuth::Jellyfin {
+        request = request.header(
+            AUTHORIZATION,
+            state.identity.authorization(Some(&state.token)),
+        );
+    }
     if state.auth == ProxyAuth::Plex {
         request = request
+            .header(PLEX_TOKEN_HEADER, &state.token)
             .header(
                 ACCEPT,
                 "application/vnd.apple.mpegurl, application/x-mpegurl, */*",
@@ -1621,6 +1653,7 @@ fn random_hex_with<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jellyfin::client::TEST_DEVICE_ID;
     use crate::jellyfin::mock::{MockJellyfin, Reply};
     use axum::http::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE};
 
@@ -1629,6 +1662,7 @@ mod tests {
             base.clone(),
             "tok-secret-123".to_string(),
             ProxyAuth::Jellyfin,
+            ClientIdentity::for_test(),
             ProxyManager::new().client,
         )
         .await
@@ -1640,6 +1674,7 @@ mod tests {
             base.clone(),
             "plex-secret-456".to_string(),
             ProxyAuth::Plex,
+            ClientIdentity::for_test(),
             ProxyManager::new().client,
         )
         .await
@@ -1663,6 +1698,7 @@ mod tests {
                 "http://127.0.0.1:8096",
                 "tok-secret-123",
                 "jellyfin",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("same origin session");
@@ -1675,6 +1711,7 @@ mod tests {
                 "http://127.0.0.1:8096",
                 "tok-secret-123",
                 "jellyfin",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("same origin session again");
@@ -1710,10 +1747,7 @@ mod tests {
         assert_eq!(response.bytes().await.expect("body").as_ref(), b"PNGDATA");
 
         let request = server.requests().pop().expect("upstream request");
-        assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret-123")
-        );
+        assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
         assert!(!proxy.public_base().contains("tok-secret-123"));
     }
 
@@ -2579,7 +2613,7 @@ mod tests {
 
     fn jellyfin_start_query() -> String {
         format!(
-            "MediaSourceId=source-1&DeviceId={DEVICE_ID}&PlaySessionId={JELLYFIN_SESSION}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=1200000000"
+            "MediaSourceId=source-1&DeviceId={TEST_DEVICE_ID}&PlaySessionId={JELLYFIN_SESSION}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=1200000000"
         )
     }
 
@@ -2650,10 +2684,7 @@ mod tests {
         assert!(!child_body.contains("tok-secret-123"));
 
         for request in server.requests() {
-            assert_eq!(
-                request.headers.get("x-emby-token").map(String::as_str),
-                Some("tok-secret-123")
-            );
+            assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
             assert!(!request.path.contains("tok-secret-123"));
             assert!(!request.path.to_ascii_lowercase().contains("api_key"));
         }
@@ -2705,10 +2736,7 @@ mod tests {
             request.headers.get("range").map(String::as_str),
             Some("bytes=0-3")
         );
-        assert_eq!(
-            request.headers.get("x-emby-token").map(String::as_str),
-            Some("tok-secret-123")
-        );
+        assert_eq!(request.jellyfin_token(), Some("tok-secret-123"));
         assert!(!request.path.contains("tok-secret-123"));
     }
 
@@ -2785,6 +2813,7 @@ mod tests {
                 "http://127.0.0.1:8096",
                 "tok-secret-123",
                 "jellyfin",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("jellyfin proxy");
@@ -2806,7 +2835,7 @@ mod tests {
 
     fn jellyfin_master_query(session: &str, max_height: i64, bitrate: i64) -> String {
         format!(
-            "MediaSourceId=source-1&DeviceId={DEVICE_ID}&PlaySessionId={session}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=0&MaxHeight={max_height}&VideoBitrate={bitrate}"
+            "MediaSourceId=source-1&DeviceId={TEST_DEVICE_ID}&PlaySessionId={session}&Container=ts&VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported&StartTimeTicks=0&MaxHeight={max_height}&VideoBitrate={bitrate}"
         )
     }
 
@@ -2830,6 +2859,7 @@ mod tests {
                 server.base_url().as_str(),
                 "tok-secret-123",
                 "jellyfin",
+                &ClientIdentity::for_test(),
             )
             .await
             .expect("proxy");
@@ -2920,6 +2950,7 @@ mod tests {
         let scope = PlaylistScope::Jellyfin {
             session: JELLYFIN_SESSION,
             item_id: "movie-1",
+            device_id: TEST_DEVICE_ID,
         };
         let body = format!(
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhttp://192.168.50.20:8096/jellyfin/Videos/movie-1/hls/00000.ts?PlaySessionId={JELLYFIN_SESSION}&api_key=tok-secret-123\n#EXT-X-MAP:URI=\"/jellyfin/Videos/movie-1/hls/init.mp4\"\n00001.ts?PlaySessionId={JELLYFIN_SESSION}\n"
