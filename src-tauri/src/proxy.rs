@@ -365,6 +365,16 @@ fn same_origin_base(server_id: &str) -> String {
     format!("/media/{server_id}")
 }
 
+fn media_client(base: &Url) -> AppResult<reqwest::Client> {
+    crate::outbound::media_server(base)?
+        .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|_| AppError::media_playback_proxy("The stream proxy could not start."))
+}
+
 /// One proxy session registry per media server. In loopback mode (the
 /// desktop default) each session binds 127.0.0.1 on an ephemeral port with
 /// a random path token and forwards only GET and HEAD media paths to that
@@ -373,7 +383,6 @@ fn same_origin_base(server_id: &str) -> String {
 /// base is the authenticated `/media/{server_id}` route prefix.
 pub struct ProxyManager {
     sessions: Mutex<HashMap<String, ProxySession>>,
-    client: reqwest::Client,
     loopback_enabled: bool,
 }
 
@@ -385,16 +394,8 @@ impl Default for ProxyManager {
 
 impl ProxyManager {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("Marquee/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .build()
-            .expect("local proxy client");
         Self {
             sessions: Mutex::new(HashMap::new()),
-            client,
             loopback_enabled: true,
         }
     }
@@ -446,7 +447,7 @@ impl ProxyManager {
                 token.to_string(),
                 auth,
                 identity.clone(),
-                self.client.clone(),
+                media_client(&base)?,
             )
             .await?;
             session.server_id = server_id.to_string();
@@ -457,7 +458,7 @@ impl ProxyManager {
                 token.to_string(),
                 auth,
                 identity.clone(),
-                self.client.clone(),
+                media_client(&base)?,
                 server_id,
             )?
         };
@@ -1663,7 +1664,7 @@ mod tests {
             "tok-secret-123".to_string(),
             ProxyAuth::Jellyfin,
             ClientIdentity::for_test(),
-            ProxyManager::new().client,
+            media_client(base).expect("client"),
         )
         .await
         .expect("proxy")
@@ -1675,7 +1676,7 @@ mod tests {
             "plex-secret-456".to_string(),
             ProxyAuth::Plex,
             ClientIdentity::for_test(),
-            ProxyManager::new().client,
+            media_client(base).expect("client"),
         )
         .await
         .expect("plex proxy")

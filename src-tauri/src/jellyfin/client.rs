@@ -230,7 +230,7 @@ pub struct JellyfinClient {
 
 impl JellyfinClient {
     pub fn new(base_url: Url, identity: &ClientIdentity) -> AppResult<Self> {
-        let http = Client::builder()
+        let http = crate::outbound::media_server(&base_url)?
             .user_agent(format!("Marquee/{}", identity.version))
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
@@ -939,7 +939,9 @@ fn safe_segment<'a>(value: &'a str, label: &str) -> AppResult<&'a str> {
 }
 
 fn network_error(error: reqwest::Error) -> AppError {
-    if error.is_timeout() {
+    if let Some(refused) = crate::outbound::refusal(&error) {
+        refused
+    } else if error.is_timeout() {
         AppError::media_server_unreachable("The Jellyfin server did not answer in time.")
     } else if error.is_connect() {
         AppError::media_server_unreachable(
