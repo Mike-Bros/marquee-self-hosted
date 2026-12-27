@@ -280,11 +280,23 @@ pub fn is_private_ip(address: IpAddr) -> bool {
                 let [.., a, b, c, d] = ip.octets();
                 return is_private_ip(IpAddr::from([a, b, c, d]));
             }
+            // Deprecated IPv4-compatible form (::/96). It is never routed on
+            // the public internet, so every address in it counts as private.
+            if segments[..6] == [0; 6] {
+                return true;
+            }
+            // 6to4 (2002::/16) carries its IPv4 address in segments 1 and 2.
+            if segments[0] == 0x2002 {
+                let [_, _, a, b, c, d, ..] = ip.octets();
+                return is_private_ip(IpAddr::from([a, b, c, d]));
+            }
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local range (fec0::/10).
+                || (segments[0] & 0xffc0) == 0xfec0
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
@@ -402,6 +414,24 @@ mod tests {
         }
         for host in ["media.example.com", "8.8.8.8", "2001:4860:4860::8888"] {
             assert!(!is_private_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn ipv6_forms_that_carry_ipv4_follow_the_private_rules() {
+        for address in [
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "2002:c0a8:0101::1",
+            "2002:7f00:0001::1",
+            "fec0::1",
+        ] {
+            let address: IpAddr = address.parse().expect(address);
+            assert!(is_private_ip(address), "{address}");
+        }
+        for address in ["2002:0808:0808::1", "2606:4700:4700::1111"] {
+            let address: IpAddr = address.parse().expect(address);
+            assert!(!is_private_ip(address), "{address}");
         }
     }
 }

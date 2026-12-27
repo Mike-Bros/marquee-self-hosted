@@ -173,6 +173,9 @@ pub(crate) struct ProxyState {
     path_token: String,
     auth: ProxyAuth,
     identity: ClientIdentity,
+    /// The Jellyfin `Authorization` value, built and checked once when the
+    /// session starts. `None` for Plex, which sends its own header.
+    authorization: Option<String>,
     base: Url,
     port: u16,
     client: reqwest::Client,
@@ -250,6 +253,7 @@ impl ProxySession {
         identity: ClientIdentity,
         client: reqwest::Client,
     ) -> AppResult<Self> {
+        let authorization = upstream_authorization(auth, &identity, &token)?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| {
@@ -264,6 +268,7 @@ impl ProxySession {
             path_token: path_token.clone(),
             auth,
             identity,
+            authorization,
             base: base_url.clone(),
             port: address.port(),
             client,
@@ -308,11 +313,13 @@ impl ProxySession {
         client: reqwest::Client,
         server_id: &str,
     ) -> AppResult<Self> {
+        let authorization = upstream_authorization(auth, &identity, &token)?;
         let state = Arc::new(ProxyState {
             token,
             path_token: random_hex(TOKEN_BYTES)?,
             auth,
             identity,
+            authorization,
             base: base_url.clone(),
             port: 0,
             client,
@@ -1177,6 +1184,19 @@ fn relative_path_allowed(base: &Url, url: &Url, state: &ProxyState) -> bool {
     }
 }
 
+/// Build the Jellyfin header once, so a token the header cannot carry fails
+/// when the session starts rather than on every stream request.
+fn upstream_authorization(
+    auth: ProxyAuth,
+    identity: &ClientIdentity,
+    token: &str,
+) -> AppResult<Option<String>> {
+    if auth == ProxyAuth::Jellyfin {
+        return identity.authorization(Some(token)).map(Some);
+    }
+    Ok(None)
+}
+
 async fn send_upstream(
     state: &ProxyState,
     url: &Url,
@@ -1189,11 +1209,8 @@ async fn send_upstream(
         .client
         .request(method, url.clone())
         .header(ACCEPT_ENCODING, "identity");
-    if state.auth == ProxyAuth::Jellyfin {
-        request = request.header(
-            AUTHORIZATION,
-            state.identity.authorization(Some(&state.token)),
-        );
+    if let Some(value) = &state.authorization {
+        request = request.header(AUTHORIZATION, value);
     }
     if state.auth == ProxyAuth::Plex {
         request = request
