@@ -27,6 +27,9 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   media servers on private addresses and trust a private certificate authority.
   See [Outbound access](docs/OUTBOUND-ACCESS.md).
 
+- One TMDB key for everyone, saved by the owner in Settings or set with
+  `MARQUEE_TMDB_API_KEY`. A user's own key still comes first.
+
 ### Changed
 
 - **Action needed for LAN media servers:** private addresses are refused unless
