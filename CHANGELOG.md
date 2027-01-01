@@ -43,6 +43,9 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   [Media servers](docs/MEDIA-SERVER-WEB.md).
 - Jellyfin requests use the documented `Authorization` header instead of the
   legacy `X-Emby-Token`.
+- In the browser, connecting a Jellyfin server opens its Quick Connect page with
+  the code filled in, so approving takes one click. Addresses can be typed without
+  `https://` or pasted from the Jellyfin web client.
 
 ### Fixed
 
@@ -56,6 +59,8 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   longer sign each other out.
 - Connecting a Jellyfin account again replaces its token instead of failing and
   leaving a revoked one behind.
+- Links that open in a new tab no longer report a blocked pop-up when the tab
+  opened.
 - Clippy 1.100 findings in the P-Stream proxy and Stremio resume filters.
 
 ## 0.1.0 - 2026-12-12

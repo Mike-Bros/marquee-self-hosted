@@ -679,8 +679,6 @@ pub struct JellyfinQuickConnectStartInput {
 pub struct JellyfinQuickConnectStart {
     pub handle: String,
     pub code: String,
-    /// Jellyfin's own Quick Connect page, where the user signs in however
-    /// their server allows and approves the code.
     pub approve_url: String,
     pub server_name: String,
     pub version: String,

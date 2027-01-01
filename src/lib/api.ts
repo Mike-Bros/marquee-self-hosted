@@ -2062,24 +2062,13 @@ export async function playerNativeClose(sessionId: string): Promise<void> {
 }
 
 /**
- * Open a validated external URL the web backend returned. The server never
- * opens anything itself, and the URL carries no token. A blocked pop-up is
- * the same typed opener error the preview path already used.
+ * Ask the browser for a new tab with a validated external URL. window.open
+ * with noopener returns null even when the tab opens, so the return value is
+ * deliberately ignored here. Callers describe a requested tab rather than an
+ * opened one and show the URL as a fallback link where they can.
  */
-function openExternalUrl(url: string): void {
-  const opened = window.open(url, "_blank", "noopener,noreferrer");
-  if (!opened) {
-    throw new ApiCallError({
-      code: "OPENER_ERROR",
-      message: "The browser blocked the new tab. Allow pop-ups and try again.",
-      diagnosticsId: "web-open",
-    });
-  }
-  try {
-    opened.opener = null;
-  } catch {
-    // Cross origin windows may refuse the assignment. The tab is open.
-  }
+export function openExternalUrl(url: string): void {
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 export async function mediaPlaybackOpen(
@@ -2093,14 +2082,7 @@ export async function mediaPlaybackOpen(
       server?.kind === "plex"
         ? plexWebItemUrl(baseUrl, server.userId, itemId)
         : jellyfinWebItemUrl(baseUrl, itemId);
-    const opened = window.open(url, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
+    openExternalUrl(url);
     return { url, displayHost: new URL(url).hostname };
   }
   const result = await call<PlayerSourceOpenResult>("media_playback_open", {
@@ -2130,14 +2112,7 @@ export async function playerSourceOpen(
         diagnosticsId: "browser-preview",
       });
     }
-    const opened = window.open(plan.sourcePage, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
+    openExternalUrl(plan.sourcePage);
     return {
       url: plan.sourcePage,
       displayHost: new URL(plan.sourcePage).hostname,
@@ -2305,20 +2280,8 @@ export async function mediaServerOpen(
     }
     const base = server.baseUrl.replace(/\/+$/, "");
     const url = server.kind === "plex" ? `${base}/web/index.html` : `${base}/web/`;
-    const opened = window.open(url, "_blank");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross origin windows may refuse the assignment. The tab is open.
-    }
-    return { displayHost: new URL(url).hostname };
+    openExternalUrl(url);
+    return { displayHost: new URL(url).hostname, url };
   }
   const result = await call<MediaServerOpenResult>("media_server_open", { serverId });
   // The desktop backend opens the server page itself. The web backend
@@ -2491,19 +2454,7 @@ export async function extensionOpen(
 ): Promise<PlayerSourceOpenResult> {
   const trimmed = externalUrl.trim();
   if (!hasBackend()) {
-    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross origin windows may refuse the assignment. The tab is open.
-    }
+    openExternalUrl(trimmed);
     let displayHost = "the extension service";
     try {
       displayHost = new URL(trimmed).hostname;
@@ -3096,19 +3047,7 @@ export async function stremioAddonOpen(
 ): Promise<PlayerSourceOpenResult> {
   const trimmed = externalUrl.trim();
   if (!hasBackend()) {
-    const opened = window.open(trimmed, "_blank", "noopener,noreferrer");
-    if (!opened) {
-      throw new ApiCallError({
-        code: "OPENER_ERROR",
-        message: "The browser blocked the new tab. Allow pop-ups and try again.",
-        diagnosticsId: "browser-preview",
-      });
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross origin windows may refuse the assignment. The tab is open.
-    }
+    openExternalUrl(trimmed);
     let displayHost = "the addon service";
     try {
       displayHost = new URL(trimmed).hostname;
