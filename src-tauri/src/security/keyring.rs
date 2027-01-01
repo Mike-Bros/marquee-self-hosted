@@ -162,7 +162,7 @@ impl KeyKind {
 
 /// A TMDB credential held in memory only. Debug is redacted so a key can never
 /// reach a log line through a derived formatter.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Credential {
     ApiKey(String),
     Bearer(String),

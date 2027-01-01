@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use futures_util::stream::{self, StreamExt};
 
 use crate::db::catalog;
 use crate::db::now_secs;
@@ -41,6 +42,8 @@ use super::browser_check as browser_check_dispatch;
 use super::external_open;
 use super::media;
 use super::stremio as stremio_dispatch;
+
+const CALENDAR_REQUESTS_AT_ONCE: usize = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeRequest {
@@ -869,8 +872,14 @@ async fn calendar(
     let mut fetched = Vec::new();
     let mut stale = false;
     let mut first_error: Option<AppError> = None;
-    for (title_id, tmdb_id) in refs {
-        match tmdb.air_dates(tmdb_id, &settings.language).await {
+    let mut air_dates = stream::iter(refs)
+        .map(|(title_id, tmdb_id)| {
+            let (tmdb, language) = (&tmdb, &settings.language);
+            async move { (title_id, tmdb.air_dates(tmdb_id, language).await) }
+        })
+        .buffered(CALENDAR_REQUESTS_AT_ONCE);
+    while let Some((title_id, outcome)) = air_dates.next().await {
+        match outcome {
             Ok(value) => {
                 stale |= value.stale;
                 fetched.push((title_id, value.value));
@@ -992,10 +1001,7 @@ async fn title_detail(
                 })
                 .await?
                 .ok_or_else(|| AppError::not_found("The title could not be loaded."))?;
-            Ok(TitleDetail {
-                stale: stale || loaded.stale,
-                ..loaded
-            })
+            Ok(TitleDetail { stale, ..loaded })
         }
         Err(error) => {
             if let Some(title_id) = existing_id {
