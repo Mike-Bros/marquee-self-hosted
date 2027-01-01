@@ -64,6 +64,7 @@ export type ApiErrorCode =
   | "MEDIA_SERVER_DENIED"
   | "EXT_TIMEOUT"
   | "EXT_OOM"
+  | "OWNER_ONLY"
   | "EXT_DENIED"
   | "EXT_INVALID"
   | "EXT_DISABLED"
@@ -607,17 +608,18 @@ export interface Bootstrap {
   theme: string;
   onboardingComplete: boolean;
   settings: AppSettings;
-  tmdbKeyPresent: boolean;
-  tmdbKeyKind: string;
+  isOwner: boolean;
+  tmdbKey: TmdbKeyStatus;
   providers: ApiProvider[];
   sources: SourceState;
   mediaServers: MediaServerSummary[];
 }
 
-export interface TmdbKeyResult {
-  keyPresent: boolean;
-  keyKind: string;
-  demoMode: boolean;
+export interface TmdbKeyStatus {
+  source: "own" | "server" | "host" | null;
+  kind: "api_key" | "read_token" | null;
+  ownSaved: boolean;
+  serverSaved: boolean;
 }
 
 export interface TmdbTestResult {
@@ -2134,9 +2136,19 @@ export async function updateFeedProbe(): Promise<UpdateFeedProbe> {
   return call<UpdateFeedProbe>("update_feed_probe", {});
 }
 
-export async function tmdbSetKey(key: string): Promise<TmdbKeyResult> {
+export const NO_TMDB_KEY: TmdbKeyStatus = {
+  source: null,
+  kind: null,
+  ownSaved: false,
+  serverSaved: false,
+};
+
+export async function tmdbSetKey(
+  key: string,
+  forEveryone: boolean,
+): Promise<TmdbKeyStatus> {
   if (!hasBackend()) throw browserKeyError();
-  return call<TmdbKeyResult>("tmdb_set_key", { key });
+  return call<TmdbKeyStatus>("tmdb_set_key", { key, forEveryone });
 }
 
 export async function tmdbTestKey(key?: string): Promise<TmdbTestResult> {
@@ -2144,9 +2156,9 @@ export async function tmdbTestKey(key?: string): Promise<TmdbTestResult> {
   return call<TmdbTestResult>("tmdb_test_key", { key: key ?? null });
 }
 
-export async function tmdbClearKey(): Promise<TmdbKeyResult> {
-  if (!hasBackend()) return { keyPresent: false, keyKind: "none", demoMode: true };
-  return call<TmdbKeyResult>("tmdb_clear_key", {});
+export async function tmdbClearKey(forEveryone: boolean): Promise<TmdbKeyStatus> {
+  if (!hasBackend()) return NO_TMDB_KEY;
+  return call<TmdbKeyStatus>("tmdb_clear_key", { forEveryone });
 }
 
 export async function mediaServerList(): Promise<MediaServerSummary[]> {
@@ -3372,8 +3384,8 @@ function demoBootstrap(): Bootstrap {
     theme: settings.theme,
     onboardingComplete: settings.onboardingComplete,
     settings,
-    tmdbKeyPresent: false,
-    tmdbKeyKind: "none",
+    isOwner: false,
+    tmdbKey: NO_TMDB_KEY,
     providers: demoApiProviders(),
     sources: {
       tmdbEnabled: false,

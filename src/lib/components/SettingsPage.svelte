@@ -35,7 +35,12 @@
   import { getAppInfo, hasBackend, isTauri, isWebBackend, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
   import { app } from "../state/app.svelte";
-  import { clearKeyMessage, saveKeyMessage } from "../tmdb-key-copy";
+  import {
+    clearKeyMessage,
+    keyKindLabel,
+    keyStatusLabel,
+    saveKeyMessage,
+  } from "../tmdb-key-copy";
   import {
     UPDATE_FEED_MISSING,
     describeFeedProbe,
@@ -63,6 +68,7 @@
   let keyMessage = $state("");
   let keyTone = $state<"info" | "success" | "error">("info");
   let keyBusy = $state<"save" | "test" | "clear" | null>(null);
+  let keyForEveryone = $state(false);
 
   let jellyfinUrl = $state("");
   let jellyfinUsername = $state("");
@@ -136,6 +142,13 @@
   );
   const canQuickStart = $derived(
     jellyfinAddress.length > 0 && (!jellyfinPrivate || jellyfinGrant),
+  );
+  const savedKey = $derived(
+    keyForEveryone ? app.tmdbKey.serverSaved : app.tmdbKey.ownSaved,
+  );
+  const keyTestable = $derived(
+    keyInput.trim() !== "" ||
+      (keyForEveryone ? app.tmdbKey.source === "server" : app.tmdbKey.source !== null),
   );
   const canConnectPlex = $derived(
     plexUrl.trim().length > 0 &&
@@ -240,12 +253,6 @@
     });
   }
 
-  function keyKindLabel(kind: string): string {
-    if (kind === "api_key") return "v3 API key";
-    if (kind === "read_token") return "v4 read token";
-    return "none";
-  }
-
   async function saveKey(): Promise<void> {
     const candidate = keyInput.trim();
     if (candidate.length === 0) {
@@ -256,11 +263,11 @@
     keyBusy = "save";
     keyMessage = "";
     try {
-      const result = await tmdbSetKey(candidate);
+      const result = await tmdbSetKey(candidate, keyForEveryone);
       keyInput = "";
       app.applyKeyResult(result);
       keyMessage = saveKeyMessage(result);
-      keyTone = result.demoMode ? "error" : "success";
+      keyTone = result.source === null ? "error" : "success";
     } catch (error) {
       keyMessage = describeApiError(error);
       keyTone = "error";
@@ -291,7 +298,7 @@
     keyBusy = "clear";
     keyMessage = "";
     try {
-      const result = await tmdbClearKey();
+      const result = await tmdbClearKey(keyForEveryone);
       keyInput = "";
       app.applyKeyResult(result);
       keyMessage = clearKeyMessage(result);
@@ -1525,9 +1532,7 @@
             <p>TMDB supplies artwork, scores and availability.</p>
           </div>
           <span class="key-status">
-            {app.keyPresent
-              ? `Key present · ${keyKindLabel(app.keyKind)}`
-              : "No key stored"}
+            {keyStatusLabel(app.tmdbKey)}
           </span>
         </div>
         <label class="field key-field" for="tmdb-key">
@@ -1536,13 +1541,21 @@
           <input
             id="tmdb-key"
             type="password"
-            placeholder={app.keyPresent ? "Enter a new key to replace it" : "Paste your TMDB API key"}
+            placeholder={savedKey ? "Enter a new key to replace it" : "Paste your TMDB API key"}
             autocomplete="off"
             spellcheck="false"
             bind:value={keyInput}
             disabled={keyBusy !== null}
           />
         </label>
+        {#if app.isOwner}
+          <label class="grant-check">
+            <input type="checkbox" bind:checked={keyForEveryone} disabled={keyBusy !== null} />
+            <span>
+              Key for everyone on this server. People with their own key keep using theirs.
+            </span>
+          </label>
+        {/if}
         <div class="key-actions">
           <button
             class="button-line"
@@ -1554,14 +1567,14 @@
           <button
             class="text-button"
             onclick={() => void testKey()}
-            disabled={keyBusy !== null}
+            disabled={keyBusy !== null || !keyTestable}
           >
             {keyBusy === "test" ? "Testing..." : "Test"}
           </button>
           <button
             class="text-button"
             onclick={() => void clearKey()}
-            disabled={keyBusy !== null || !app.keyPresent}
+            disabled={keyBusy !== null || !savedKey}
           >
             {keyBusy === "clear" ? "Clearing..." : "Clear"}
           </button>
@@ -1741,7 +1754,7 @@
               <Icon name="layers" size={15} />
               Use demo catalogue
             </button>
-          {:else if app.keyPresent}
+          {:else if app.tmdbKey.source !== null}
             <button class="button-line" onclick={() => app.useLiveCatalogue()}>
               <Icon name="refresh" size={15} />
               Use live TMDB data
