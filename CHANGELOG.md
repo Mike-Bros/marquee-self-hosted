@@ -61,6 +61,9 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   leaving a revoked one behind.
 - Links that open in a new tab no longer report a blocked pop-up when the tab
   opened.
+- In the demo catalogue, opening a title it does not have says so instead of
+  showing a different film.
+- The Jellyfin page describes the approval step instead of asking for a password.
 - Clippy 1.100 findings in the P-Stream proxy and Stremio resume filters.
 
 ## 0.1.0 - 2026-12-12
