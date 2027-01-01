@@ -110,9 +110,6 @@ impl TmdbService {
         }
     }
 
-    /// Test only: the same service against a local stand-in server, so key
-    /// validation runs without the network.
-    #[cfg(test)]
     pub fn with_base_url(&self, base_url: &str) -> AppResult<Self> {
         Ok(Self {
             db: self.db.clone(),

@@ -10,12 +10,15 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{AppError, AppResult};
 use crate::storage_crypto;
 
 pub const KEYRING_SERVICE: &str = "app.marquee.self-hosted";
 pub const TMDB_KEY_USER: &str = "tmdb";
 pub const SECRET_STORE_ENV: &str = "MARQUEE_SECRET_STORE_PATH";
+pub const HOST_TMDB_KEY_ENV: &str = "MARQUEE_TMDB_API_KEY";
 
 static STORE_PATH: OnceLock<PathBuf> = OnceLock::new();
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -95,8 +98,15 @@ fn write_atomic_temp(path: &std::path::Path, raw: &str) -> std::io::Result<()> {
 }
 
 fn read_entry(user: &str) -> AppResult<Option<String>> {
+    decrypt_entry(&read_map()?, user)
+}
+
+fn read_map() -> AppResult<BTreeMap<String, String>> {
     let started = crate::profiling::timer();
-    let result = read_entry_inner(user);
+    let result = STORE_LOCK
+        .lock()
+        .map_err(|_| AppError::keyring_unavailable())
+        .and_then(|_guard| read_map_unlocked());
     if let Some(started) = started {
         crate::profiling::observe(
             &crate::profiling::registry::SECRET_READ,
@@ -107,19 +117,11 @@ fn read_entry(user: &str) -> AppResult<Option<String>> {
     result
 }
 
-fn read_entry_inner(user: &str) -> AppResult<Option<String>> {
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| AppError::keyring_unavailable())?;
-    let map = read_map_unlocked()?;
-    match map.get(user) {
-        None => Ok(None),
-        Some(stored) => {
-            let value =
-                storage_crypto::decrypt(stored).map_err(|_| AppError::keyring_unavailable())?;
-            Ok(Some(value))
-        }
-    }
+fn decrypt_entry(map: &BTreeMap<String, String>, user: &str) -> AppResult<Option<String>> {
+    map.get(user)
+        .map(|stored| storage_crypto::decrypt(stored))
+        .transpose()
+        .map_err(|_| AppError::keyring_unavailable())
 }
 
 fn write_entry(user: &str, value: &str) -> AppResult<()> {
@@ -143,7 +145,8 @@ fn delete_entry(user: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeyKind {
     None,
     ApiKey,
@@ -375,25 +378,71 @@ pub fn delete_stremio_manifest_json_scoped(tenant_id: i64, addon_id: &str) -> Ap
     delete_entry(&stremio_manifest_json_user_scoped(tenant_id, addon_id))
 }
 
-pub fn read_tmdb_key() -> AppResult<Option<String>> {
-    read_entry(TMDB_KEY_USER)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TmdbKeySource {
+    Own,
+    Server,
+    Host,
 }
 
-pub fn write_tmdb_key(value: &str) -> AppResult<()> {
+pub struct TmdbKeys {
+    pub in_use: Option<(TmdbKeySource, Credential)>,
+    pub own_saved: bool,
+    pub server_saved: bool,
+}
+
+impl TmdbKeys {
+    pub fn credential(self) -> Option<Credential> {
+        self.in_use.map(|(_, credential)| credential)
+    }
+}
+
+pub fn resolve_tmdb_keys(
+    subject: Option<&str>,
+    host_key: Option<Credential>,
+) -> AppResult<TmdbKeys> {
+    let saved = read_map()?;
+    let own = subject.map(tmdb_subject_user);
+    let own_saved = own.as_ref().is_some_and(|own| saved.contains_key(own));
+    let server_saved = saved.contains_key(TMDB_KEY_USER);
+    let (source, credential) = match own {
+        Some(own) if own_saved => (TmdbKeySource::Own, saved_credential(&saved, &own)),
+        _ if server_saved => (
+            TmdbKeySource::Server,
+            saved_credential(&saved, TMDB_KEY_USER),
+        ),
+        _ => (TmdbKeySource::Host, host_key),
+    };
+    Ok(TmdbKeys {
+        in_use: credential.map(|credential| (source, credential)),
+        own_saved,
+        server_saved,
+    })
+}
+
+fn saved_credential(saved: &BTreeMap<String, String>, user: &str) -> Option<Credential> {
+    let credential = decrypt_entry(saved, user)
+        .and_then(|key| key.as_deref().map(Credential::from_key).transpose());
+    credential.unwrap_or_else(|error| {
+        tracing::warn!(code = error.code.as_str(), "a saved TMDB key is not usable");
+        None
+    })
+}
+
+pub fn write_server_tmdb_key(value: &str) -> AppResult<()> {
     write_entry(TMDB_KEY_USER, value)
 }
 
-pub fn delete_tmdb_key() -> AppResult<()> {
+pub fn delete_server_tmdb_key() -> AppResult<()> {
     delete_entry(TMDB_KEY_USER)
 }
 
-/// The TMDB key entry name for one verified subject. The deployment default
-/// keeps the bare `tmdb` name; a subject's own key is namespaced by subject so
-/// one caller can never read, replace or clear another caller's key.
 pub fn tmdb_subject_user(subject: &str) -> String {
     format!("{TMDB_KEY_USER}:subject:{subject}")
 }
 
+#[cfg(test)]
 pub fn read_tmdb_key_for_subject(subject: &str) -> AppResult<Option<String>> {
     read_entry(&tmdb_subject_user(subject))
 }
