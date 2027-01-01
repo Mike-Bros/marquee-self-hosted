@@ -28,7 +28,7 @@
   } from "../api";
   import { providerById, providers } from "../data/demo";
   import { formatLastSeen, hostFromUrl } from "../jellyfin";
-  import { reserveTab } from "../open-tab";
+  import { browserTabRequestedNotice, reserveTab, type BrowserTabLink } from "../open-tab";
   import { pauseOrTabReturn, quickConnect } from "../quick-connect";
   import { isPrivateHostInput, tidyServerAddress } from "../server-address";
   import { imageCacheStats, type ImageCacheStats } from "../images";
@@ -78,6 +78,7 @@
   let jellyfinBusy = $state<"add" | "test" | "remove" | null>(null);
   let jellyfinMessage = $state("");
   let jellyfinTone = $state<"info" | "success" | "error">("info");
+  let jellyfinMessageLink = $state<BrowserTabLink | null>(null);
   let jellyfinTestId = $state("");
   let jellyfinRemoveId = $state("");
   let jellyfinPreview = $state<DemoJellyfinState>(getDemoJellyfinState());
@@ -329,6 +330,16 @@
     jellyfinUrlInput?.focus();
   }
 
+  function setJellyfinMessage(
+    text: string,
+    tone: "info" | "success" | "error",
+    link: BrowserTabLink | null = null,
+  ): void {
+    jellyfinMessage = text;
+    jellyfinTone = tone;
+    jellyfinMessageLink = link;
+  }
+
   function resetJellyfinForm(): void {
     stopQuickConnect();
     jellyfinMode = backend ? "quick" : "password";
@@ -336,13 +347,13 @@
     jellyfinUsername = "";
     jellyfinPassword = "";
     jellyfinGrant = false;
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
   }
 
   function setJellyfinMode(mode: "password" | "quick"): void {
     stopQuickConnect();
     jellyfinMode = mode;
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
   }
 
   async function startQuickConnect(): Promise<void> {
@@ -350,7 +361,7 @@
     const attempt = new AbortController();
     quickAttempt = attempt;
     quick = { step: "starting" };
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
     const tab = webServer ? reserveTab() : null;
     attempt.signal.addEventListener("abort", () => tab?.closeUnused());
     const input = {
@@ -380,21 +391,23 @@
       if (result.status === "approved") {
         resetJellyfinForm();
         jellyfinAddOpen = false;
-        jellyfinMessage = `${result.server.name} connected. Marquee can read its libraries.`;
-        jellyfinTone = "success";
+        setJellyfinMessage(
+          `${result.server.name} connected. Marquee can read its libraries.`,
+          "success",
+        );
       } else {
         stopQuickConnect();
-        jellyfinMessage = "The code expired. Connect again for a new one.";
-        jellyfinTone = "error";
+        setJellyfinMessage("The code expired. Connect again for a new one.", "error");
       }
     } catch (error) {
       if (attempt.signal.aborted) return;
       stopQuickConnect();
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
-      if (jellyfinMessage === JELLYFIN_QUICK_CONNECT_DISABLED) {
+      const message = describeApiError(error);
+      if (message === JELLYFIN_QUICK_CONNECT_DISABLED) {
         jellyfinMode = "password";
-        jellyfinTone = "info";
+        setJellyfinMessage(message, "info");
+      } else {
+        setJellyfinMessage(message, "error");
       }
     }
   }
@@ -407,8 +420,10 @@
       copiedCode = shown.code;
     } catch {
       if (quick !== shown) return;
-      jellyfinMessage = "The code could not be copied. Select it and copy it by hand.";
-      jellyfinTone = "info";
+      setJellyfinMessage(
+        "The code could not be copied. Select it and copy it by hand.",
+        "info",
+      );
     }
   }
 
@@ -422,12 +437,11 @@
     try {
       const opened = await mediaServerOpen(server.id);
       if (quick.step !== "waiting") {
-        jellyfinMessage = `Opened ${opened.displayHost} in your browser.`;
-        jellyfinTone = "info";
+        const notice = browserTabRequestedNotice(opened.displayHost, opened.url);
+        setJellyfinMessage(notice.body, "info", notice.link ?? null);
       }
     } catch (error) {
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
+      setJellyfinMessage(describeApiError(error), "error");
     } finally {
       jellyfinOpening = "";
     }
@@ -436,24 +450,23 @@
   async function connectJellyfin(): Promise<void> {
     const url = jellyfinAddress;
     if (url.length === 0) {
-      jellyfinMessage = "Enter the Jellyfin server address.";
-      jellyfinTone = "error";
+      setJellyfinMessage("Enter the Jellyfin server address.", "error");
       return;
     }
     if (jellyfinUsername.trim().length === 0 || jellyfinPassword.length === 0) {
-      jellyfinMessage = "Enter the Jellyfin username and password.";
-      jellyfinTone = "error";
+      setJellyfinMessage("Enter the Jellyfin username and password.", "error");
       return;
     }
     if (jellyfinPrivate && !jellyfinGrant) {
-      jellyfinMessage =
-        "Grant Marquee permission to contact this private network address before Connect.";
-      jellyfinTone = "error";
+      setJellyfinMessage(
+        "Grant Marquee permission to contact this private network address before Connect.",
+        "error",
+      );
       return;
     }
 
     jellyfinBusy = "add";
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
     try {
       const server = await mediaServerAdd({
         kind: "jellyfin",
@@ -466,13 +479,14 @@
       jellyfinAddOpen = false;
       jellyfinPreview = "connected";
       await app.refreshMediaServers();
-      jellyfinMessage = backend
-        ? `${server.name} connected. Marquee can read its libraries.`
-        : "Sample Jellyfin library connected in the preview. No server was contacted.";
-      jellyfinTone = "success";
+      setJellyfinMessage(
+        backend
+          ? `${server.name} connected. Marquee can read its libraries.`
+          : "Sample Jellyfin library connected in the preview. No server was contacted.",
+        "success",
+      );
     } catch (error) {
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
+      setJellyfinMessage(describeApiError(error), "error");
     } finally {
       jellyfinBusy = null;
     }
@@ -482,17 +496,18 @@
     jellyfinBusy = "test";
     jellyfinTestId = server.id;
     jellyfinRemoveId = "";
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
     try {
       const health = await mediaServerTest(server.id);
       await app.refreshMediaServers();
-      jellyfinMessage = backend
-        ? `${health.serverName} answered as ${health.userName}. Jellyfin ${health.version || "version unknown"}.`
-        : health.message;
-      jellyfinTone = "success";
+      setJellyfinMessage(
+        backend
+          ? `${health.serverName} answered as ${health.userName}. Jellyfin ${health.version || "version unknown"}.`
+          : health.message,
+        "success",
+      );
     } catch (error) {
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
+      setJellyfinMessage(describeApiError(error), "error");
     } finally {
       jellyfinBusy = null;
       jellyfinTestId = "";
@@ -502,22 +517,25 @@
   async function removeJellyfin(server: MediaServerSummary): Promise<void> {
     if (jellyfinRemoveId !== server.id) {
       jellyfinRemoveId = server.id;
-      jellyfinMessage = `Remove ${server.name}? Click Confirm remove to delete the saved connection.`;
-      jellyfinTone = "info";
+      setJellyfinMessage(
+        `Remove ${server.name}? Click Confirm remove to delete the saved connection.`,
+        "info",
+      );
       return;
     }
     jellyfinBusy = "remove";
-    jellyfinMessage = "";
+    setJellyfinMessage("", jellyfinTone);
     try {
       await mediaServerRemove(server.id);
       jellyfinRemoveId = "";
       await app.refreshMediaServers();
       jellyfinPreview = app.jellyfinConnected ? "connected" : "setup";
-      jellyfinMessage = "Jellyfin server removed. Its access token was deleted.";
-      jellyfinTone = "info";
+      setJellyfinMessage(
+        "Jellyfin server removed. Its access token was deleted.",
+        "info",
+      );
     } catch (error) {
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
+      setJellyfinMessage(describeApiError(error), "error");
     } finally {
       jellyfinBusy = null;
     }
@@ -526,13 +544,14 @@
   async function previewJellyfin(state: DemoJellyfinState): Promise<void> {
     jellyfinPreview = state;
     await app.setJellyfinPreview(state);
-    jellyfinMessage =
+    setJellyfinMessage(
       state === "setup"
         ? "Setup preview. Add a server in the form above."
         : state === "empty"
           ? "Empty library preview. The server answers with no films or series."
-          : "Sample library preview is back.";
-    jellyfinTone = "info";
+          : "Sample library preview is back.",
+      "info",
+    );
   }
 
   async function startPlexSignIn(): Promise<void> {
@@ -1238,6 +1257,14 @@
             role="status"
           >
             {jellyfinMessage}
+            {#if jellyfinMessageLink}
+              <a
+                class="message-link"
+                href={jellyfinMessageLink.href}
+                target="_blank"
+                rel="noopener noreferrer">{jellyfinMessageLink.label}</a
+              >
+            {/if}
           </p>
         {/if}
 
@@ -2353,6 +2380,14 @@
 
   .key-message.error {
     color: #e7a08b;
+  }
+
+  .message-link {
+    margin-left: 6px;
+    color: var(--ink);
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 
   .key-message.success {

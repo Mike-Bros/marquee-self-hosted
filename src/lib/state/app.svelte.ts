@@ -30,6 +30,7 @@ import {
 } from "../api";
 import { catalogue } from "../data/catalogue.svelte";
 import { isWebBackend } from "../ipc";
+import type { BrowserTabLink } from "../open-tab";
 import { keyResultAnnouncement } from "../tmdb-key-copy";
 import { demoProfile, episodeKey, resumeSeeds } from "../data/demo";
 import {
@@ -102,6 +103,7 @@ export interface AppNotice {
   title: string;
   body: string;
   tone: "info" | "warning" | "error";
+  link?: BrowserTabLink;
 }
 
 class AppStore {

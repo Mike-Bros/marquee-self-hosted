@@ -2061,6 +2061,12 @@ export async function playerNativeClose(sessionId: string): Promise<void> {
   await call<void>("player_native_close", { sessionId });
 }
 
+/**
+ * Ask the browser for a new tab with a validated external URL. window.open
+ * with noopener returns null even when the tab opens, so the return value is
+ * deliberately ignored here. Callers describe a requested tab rather than an
+ * opened one and show the URL as a fallback link where they can.
+ */
 export function openExternalUrl(url: string): void {
   window.open(url, "_blank", "noopener,noreferrer");
 }
@@ -2275,7 +2281,7 @@ export async function mediaServerOpen(
     const base = server.baseUrl.replace(/\/+$/, "");
     const url = server.kind === "plex" ? `${base}/web/index.html` : `${base}/web/`;
     openExternalUrl(url);
-    return { displayHost: new URL(url).hostname };
+    return { displayHost: new URL(url).hostname, url };
   }
   const result = await call<MediaServerOpenResult>("media_server_open", { serverId });
   // The desktop backend opens the server page itself. The web backend
