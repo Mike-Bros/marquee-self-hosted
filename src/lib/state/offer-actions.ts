@@ -1,6 +1,7 @@
 import {
   describeApiError,
   offerOpen,
+  openExternalUrl,
   type OfferOpenResult,
 } from "../api";
 import { hasBackend } from "../ipc";
@@ -45,20 +46,7 @@ export async function openOfferTarget(
   }
 
   if (!hasBackend()) {
-    const opened = window.open(target.url, "_blank");
-    if (!opened) {
-      app.showNotice({
-        tone: "warning",
-        title: "The browser blocked the new tab",
-        body: "Allow pop-ups for this site, then choose the link again.",
-      });
-      return;
-    }
-    try {
-      opened.opener = null;
-    } catch {
-      // Cross-origin windows may refuse the assignment; the new tab is open.
-    }
+    openExternalUrl(target.url);
     announceOpened(target, hostOf(target.url) ?? "the service");
     return;
   }

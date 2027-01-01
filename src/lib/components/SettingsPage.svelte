@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { check, Update } from "@tauri-apps/plugin-updater";
   import {
     describeApiError,
@@ -27,7 +27,10 @@
     type UpdateFeedProbe,
   } from "../api";
   import { providerById, providers } from "../data/demo";
-  import { formatLastSeen, hostFromUrl, isPrivateHostInput } from "../jellyfin";
+  import { formatLastSeen, hostFromUrl } from "../jellyfin";
+  import { reserveTab } from "../open-tab";
+  import { pauseOrTabReturn, quickConnect } from "../quick-connect";
+  import { isPrivateHostInput, tidyServerAddress } from "../server-address";
   import { imageCacheStats, type ImageCacheStats } from "../images";
   import { getAppInfo, hasBackend, isTauri, isWebBackend, type AppInfo } from "../ipc";
   import { router } from "../router.svelte";
@@ -66,7 +69,7 @@
   let jellyfinPassword = $state("");
   let jellyfinGrant = $state(false);
   let jellyfinAddOpen = $state(false);
-  let jellyfinBusy = $state<"add" | "test" | "remove" | "quick" | null>(null);
+  let jellyfinBusy = $state<"add" | "test" | "remove" | null>(null);
   let jellyfinMessage = $state("");
   let jellyfinTone = $state<"info" | "success" | "error">("info");
   let jellyfinTestId = $state("");
@@ -74,20 +77,14 @@
   let jellyfinPreview = $state<DemoJellyfinState>(getDemoJellyfinState());
 
   let jellyfinMode = $state<"password" | "quick">(hasBackend() ? "quick" : "password");
-  let jellyfinQuickState = $state<
-    "idle" | "starting" | "waiting" | "approved" | "expired" | "canceled" | "error"
-  >("idle");
-  let jellyfinQuickCode = $state("");
-  let jellyfinApproveUrl = $state("");
-  let jellyfinQuickHandle = $state("");
-  let jellyfinQuickTimer: number | undefined;
-  let jellyfinQuickPolling = false;
+  type QuickStep =
+    | { step: "idle" | "starting" }
+    | { step: "waiting"; code: string; approveUrl: string; tabOpened: boolean };
+  let quick = $state<QuickStep>({ step: "idle" });
+  let copiedCode = $state("");
+  let quickAttempt: AbortController | null = null;
+  let jellyfinUrlInput = $state<HTMLInputElement>();
   let jellyfinOpening = $state("");
-
-  const QUICK_INSTRUCTION =
-    "Waiting for approval. Sign in to Jellyfin the way you normally do, single sign-on included, then choose Quick Connect in the user menu and enter the code.";
-  const QUICK_EXPIRED = "The code expired. Start again.";
-  const QUICK_CANCELED = "Quick Connect canceled.";
 
   let plexUrl = $state("");
   let plexToken = $state("");
@@ -120,8 +117,9 @@
   const plexServers = $derived(
     app.mediaServers.filter((server) => server.kind === "plex"),
   );
-  const jellyfinPrivate = $derived(isPrivateHostInput(jellyfinUrl));
-  const jellyfinHost = $derived(hostFromUrl(jellyfinUrl) || "this address");
+  const jellyfinAddress = $derived(tidyServerAddress(jellyfinUrl));
+  const jellyfinPrivate = $derived(isPrivateHostInput(jellyfinAddress));
+  const jellyfinHost = $derived(hostFromUrl(jellyfinAddress) || "this address");
   const jellyfinConnected = $derived(
     jellyfinServers.filter((server) => server.tokenPresent).length,
   );
@@ -131,18 +129,13 @@
     plexServers.filter((server) => server.tokenPresent).length,
   );
   const canConnect = $derived(
-    jellyfinUrl.trim().length > 0 &&
+    jellyfinAddress.length > 0 &&
       jellyfinUsername.trim().length > 0 &&
       jellyfinPassword.length > 0 &&
       (!jellyfinPrivate || jellyfinGrant),
   );
   const canQuickStart = $derived(
-    jellyfinUrl.trim().length > 0 && (!jellyfinPrivate || jellyfinGrant),
-  );
-  const matchingJellyfinServer = $derived(
-    jellyfinServers.find(
-      (server) => hostFromUrl(server.baseUrl) === hostFromUrl(jellyfinUrl),
-    ),
+    jellyfinAddress.length > 0 && (!jellyfinPrivate || jellyfinGrant),
   );
   const canConnectPlex = $derived(
     plexUrl.trim().length > 0 &&
@@ -317,134 +310,103 @@
     keyTone = "info";
   }
 
-  function stopQuickPolling(): void {
-    if (jellyfinQuickTimer !== undefined) {
-      window.clearInterval(jellyfinQuickTimer);
-      jellyfinQuickTimer = undefined;
-    }
-    jellyfinQuickPolling = false;
-  }
-
-  function setJellyfinMode(mode: "password" | "quick"): void {
-    if (jellyfinMode === mode) return;
-    stopQuickPolling();
-    if (backend && jellyfinQuickHandle) {
-      void jellyfinQuickConnectCancel(jellyfinQuickHandle).catch(() => undefined);
-    }
-    jellyfinQuickHandle = "";
-    jellyfinQuickCode = "";
-    jellyfinQuickState = "idle";
-    jellyfinMode = mode;
-    jellyfinMessage = "";
-    jellyfinTone = "info";
-  }
-
-  async function startQuickConnect(): Promise<void> {
-    if (!backend) return;
-    const url = jellyfinUrl.trim();
-    if (url.length === 0) {
-      jellyfinMessage = "Enter the Jellyfin server address.";
-      jellyfinTone = "error";
-      return;
-    }
-    if (jellyfinPrivate && !jellyfinGrant) {
-      jellyfinMessage =
-        "Grant Marquee permission to contact this private network address before Connect.";
-      jellyfinTone = "error";
-      return;
-    }
-
-    stopQuickPolling();
-    jellyfinBusy = "quick";
-    jellyfinQuickState = "starting";
-    jellyfinQuickCode = "";
-    jellyfinQuickHandle = "";
-    jellyfinMessage = "";
-    try {
-      const started = await jellyfinQuickConnectStart({
-        baseUrl: url,
-        allowPrivateNetwork: jellyfinPrivate ? jellyfinGrant : false,
-      });
-      jellyfinQuickHandle = started.handle;
-      jellyfinQuickCode = started.code;
-      jellyfinApproveUrl = started.approveUrl;
-      jellyfinQuickState = "waiting";
-      jellyfinMessage = QUICK_INSTRUCTION;
-      jellyfinTone = "info";
-      jellyfinQuickTimer = window.setInterval(() => void pollQuickConnect(), 2000);
-    } catch (error) {
-      const message = describeApiError(error);
-      if (message === JELLYFIN_QUICK_CONNECT_DISABLED) {
-        setJellyfinMode("password");
-        jellyfinMessage = message;
-        return;
-      }
-      jellyfinQuickState = "error";
-      jellyfinMessage = message;
-      jellyfinTone = "error";
-    } finally {
-      jellyfinBusy = null;
-    }
-  }
-
-  async function pollQuickConnect(): Promise<void> {
-    if (
-      !backend ||
-      jellyfinQuickPolling ||
-      jellyfinQuickState !== "waiting" ||
-      jellyfinQuickHandle.length === 0
-    ) {
-      return;
-    }
-    jellyfinQuickPolling = true;
-    const handle = jellyfinQuickHandle;
-    try {
-      const outcome = await jellyfinQuickConnectPoll(handle);
-      if (handle !== jellyfinQuickHandle || jellyfinQuickState !== "waiting") return;
-      if (outcome.status === "waiting") return;
-
-      stopQuickPolling();
-      jellyfinQuickHandle = "";
-      jellyfinQuickCode = "";
-      if (outcome.status === "expired") {
-        jellyfinQuickState = "expired";
-        jellyfinMessage = QUICK_EXPIRED;
-        jellyfinTone = "error";
-        return;
-      }
-
-      jellyfinQuickState = "approved";
-      jellyfinAddOpen = false;
-      jellyfinGrant = false;
-      jellyfinPreview = "connected";
-      await app.refreshMediaServers();
-      jellyfinMessage = backend
-        ? `${outcome.server.name} connected. Marquee can read its libraries.`
-        : "";
-      jellyfinTone = "success";
-    } catch (error) {
-      if (handle !== jellyfinQuickHandle || jellyfinQuickState !== "waiting") return;
-      stopQuickPolling();
-      jellyfinQuickHandle = "";
-      jellyfinQuickCode = "";
-      jellyfinQuickState = "error";
-      jellyfinMessage = describeApiError(error);
-      jellyfinTone = "error";
-    } finally {
-      jellyfinQuickPolling = false;
-    }
+  function stopQuickConnect(): void {
+    quickAttempt?.abort();
+    quickAttempt = null;
+    quick = { step: "idle" };
   }
 
   async function cancelQuickConnect(): Promise<void> {
-    const handle = jellyfinQuickHandle;
-    stopQuickPolling();
-    jellyfinQuickHandle = "";
-    jellyfinQuickCode = "";
-    jellyfinQuickState = "canceled";
-    jellyfinMessage = QUICK_CANCELED;
-    jellyfinTone = "info";
-    if (!backend || handle.length === 0) return;
-    void jellyfinQuickConnectCancel(handle).catch(() => undefined);
+    stopQuickConnect();
+    await tick();
+    jellyfinUrlInput?.focus();
+  }
+
+  function resetJellyfinForm(): void {
+    stopQuickConnect();
+    jellyfinMode = backend ? "quick" : "password";
+    jellyfinUrl = "";
+    jellyfinUsername = "";
+    jellyfinPassword = "";
+    jellyfinGrant = false;
+    jellyfinMessage = "";
+  }
+
+  function setJellyfinMode(mode: "password" | "quick"): void {
+    stopQuickConnect();
+    jellyfinMode = mode;
+    jellyfinMessage = "";
+  }
+
+  async function startQuickConnect(): Promise<void> {
+    stopQuickConnect();
+    const attempt = new AbortController();
+    quickAttempt = attempt;
+    quick = { step: "starting" };
+    jellyfinMessage = "";
+    const tab = webServer ? reserveTab() : null;
+    attempt.signal.addEventListener("abort", () => tab?.closeUnused());
+    const input = {
+      baseUrl: jellyfinAddress,
+      allowPrivateNetwork: jellyfinPrivate && jellyfinGrant,
+    };
+    try {
+      const result = await quickConnect(
+        {
+          start: () => jellyfinQuickConnectStart(input),
+          poll: jellyfinQuickConnectPoll,
+          cancel: jellyfinQuickConnectCancel,
+        },
+        pauseOrTabReturn,
+        ({ code, approveUrl }) => {
+          quick = {
+            step: "waiting",
+            code,
+            approveUrl,
+            tabOpened: tab?.open(approveUrl) ?? false,
+          };
+        },
+        attempt.signal,
+      );
+      if (result.status === "approved") await app.refreshMediaServers();
+      if (attempt.signal.aborted) return;
+      if (result.status === "approved") {
+        resetJellyfinForm();
+        jellyfinAddOpen = false;
+        jellyfinMessage = `${result.server.name} connected. Marquee can read its libraries.`;
+        jellyfinTone = "success";
+      } else {
+        stopQuickConnect();
+        jellyfinMessage = "The code expired. Connect again for a new one.";
+        jellyfinTone = "error";
+      }
+    } catch (error) {
+      if (attempt.signal.aborted) return;
+      stopQuickConnect();
+      jellyfinMessage = describeApiError(error);
+      jellyfinTone = "error";
+      if (jellyfinMessage === JELLYFIN_QUICK_CONNECT_DISABLED) {
+        jellyfinMode = "password";
+        jellyfinTone = "info";
+      }
+    }
+  }
+
+  async function copyQuickCode(): Promise<void> {
+    if (quick.step !== "waiting") return;
+    const shown = quick;
+    try {
+      await navigator.clipboard.writeText(shown.code);
+      copiedCode = shown.code;
+    } catch {
+      if (quick !== shown) return;
+      jellyfinMessage = "The code could not be copied. Select it and copy it by hand.";
+      jellyfinTone = "info";
+    }
+  }
+
+  function takeFocus(node: HTMLElement): void {
+    node.focus();
   }
 
   async function openJellyfinServer(server: MediaServerSummary): Promise<void> {
@@ -452,7 +414,7 @@
     jellyfinOpening = server.id;
     try {
       const opened = await mediaServerOpen(server.id);
-      if (jellyfinQuickState !== "waiting") {
+      if (quick.step !== "waiting") {
         jellyfinMessage = `Opened ${opened.displayHost} in your browser.`;
         jellyfinTone = "info";
       }
@@ -464,19 +426,8 @@
     }
   }
 
-  async function openSavedJellyfin(): Promise<void> {
-    const server = matchingJellyfinServer;
-    if (!server) {
-      jellyfinMessage =
-        "Marquee opens a saved Jellyfin server. Connect this address once, then try again.";
-      jellyfinTone = "info";
-      return;
-    }
-    await openJellyfinServer(server);
-  }
-
   async function connectJellyfin(): Promise<void> {
-    const url = jellyfinUrl.trim();
+    const url = jellyfinAddress;
     if (url.length === 0) {
       jellyfinMessage = "Enter the Jellyfin server address.";
       jellyfinTone = "error";
@@ -504,8 +455,7 @@
         password: jellyfinPassword,
         allowPrivateNetwork: jellyfinPrivate ? jellyfinGrant : false,
       });
-      jellyfinPassword = "";
-      jellyfinGrant = false;
+      resetJellyfinForm();
       jellyfinAddOpen = false;
       jellyfinPreview = "connected";
       await app.refreshMediaServers();
@@ -861,10 +811,7 @@
   }
 
   onDestroy(() => {
-    stopQuickPolling();
-    if (backend && jellyfinQuickHandle) {
-      void jellyfinQuickConnectCancel(jellyfinQuickHandle).catch(() => undefined);
-    }
+    stopQuickConnect();
     updaterDisposed = true;
     void closeActiveUpdate();
   });
@@ -1040,7 +987,7 @@
         <div class="panel-head">
           <div>
             <h2 id="jellyfin-title">Jellyfin</h2>
-            <p>A server on your network, read by Marquee directly.</p>
+            <p>Your own servers, read by Marquee directly. Add as many as you like.</p>
           </div>
           <span class="key-status">
             {jellyfinConnected > 0
@@ -1106,52 +1053,78 @@
               <span class="field-label">Server URL</span>
               <input
                 id="jellyfin-url"
+                bind:this={jellyfinUrlInput}
                 type="text"
                 inputmode="url"
-                placeholder="http://127.0.0.1:8096"
+                placeholder="jellyfin.example.com"
                 autocomplete="off"
                 spellcheck="false"
                 bind:value={jellyfinUrl}
                 oninput={() => {
                   jellyfinGrant = false;
                 }}
-                disabled={jellyfinBusy !== null}
+                disabled={jellyfinBusy !== null || quick.step !== "idle"}
               />
             </label>
-            <label class="grant-check">
-              <input
-                type="checkbox"
-                checked={jellyfinMode === "password"}
-                onchange={() =>
-                  setJellyfinMode(jellyfinMode === "quick" ? "password" : "quick")}
-              />
-              <span>Use a username and password instead</span>
-            </label>
+            {#if quick.step !== "waiting"}
+              <label class="grant-check">
+                <input
+                  type="checkbox"
+                  checked={jellyfinMode === "password"}
+                  onchange={() =>
+                    setJellyfinMode(jellyfinMode === "quick" ? "password" : "quick")}
+                />
+                <span>Use a username and password instead</span>
+              </label>
+            {/if}
 
             {#if jellyfinMode === "quick"}
-              <div class="private-grant">
-                {#if !backend}
+              {#if !backend}
+                <div class="private-grant">
                   <p class="pin-wait">
                     Preview only. Quick Connect signs in through the desktop app. No
                     command is called here.
                   </p>
-                {:else if jellyfinQuickState === "starting"}
-                  <p class="pin-wait">Starting Quick Connect...</p>
-                {:else if jellyfinQuickState === "waiting"}
-                  <p><b>Enter this code in Jellyfin: {jellyfinQuickCode}</b></p>
+                </div>
+              {:else if quick.step === "waiting"}
+                <div
+                  class="private-grant"
+                  role="group"
+                  aria-labelledby="jellyfin-approve-title"
+                  tabindex="-1"
+                  use:takeFocus
+                >
+                  <p id="jellyfin-approve-title"><b>Approve Marquee in Jellyfin</b></p>
+                  <p>
+                    {quick.tabOpened
+                      ? "Jellyfin opened in a new tab with this code filled in."
+                      : "Open Jellyfin with this code filled in."}
+                    Sign in if it asks, then choose Authorize.
+                  </p>
+                  <div class="pin-actions">
+                    <b class="pin-code-value">{quick.code}</b>
+                    <button class="text-button" onclick={() => void copyQuickCode()}>
+                      {copiedCode === quick.code ? "Copied" : "Copy code"}
+                    </button>
+                  </div>
                   <div class="pin-actions">
                     <a
                       class="button-line"
-                      href={jellyfinApproveUrl}
+                      href={quick.approveUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                     >
-                      Open Jellyfin to approve
+                      {quick.tabOpened ? "Open Jellyfin again" : "Open Jellyfin"}
                     </a>
-                    <span class="pin-wait">Server: {jellyfinUrl.trim()}</span>
+                    <button class="text-button" onclick={() => void cancelQuickConnect()}>Cancel</button>
                   </div>
-                {/if}
-              </div>
+                  <p class="token-help">
+                    Then come back to Marquee; it connects by itself. If
+                    Jellyfin shows its home page after you sign in, open it again
+                    from here.
+                  </p>
+                </div>
+              {/if}
             {:else}
               <label class="field" for="jellyfin-user">
                 <span class="field-icon"><Icon name="globe" size={17} /></span>
@@ -1178,7 +1151,7 @@
               </label>
             {/if}
 
-            {#if jellyfinPrivate}
+            {#if jellyfinPrivate && quick.step !== "waiting"}
               <div class="private-grant">
                 <p>
                   <b>{jellyfinHost}</b> is a private network address. Marquee
@@ -1192,7 +1165,7 @@
                     This grant covers only {jellyfinHost}.
                   </span>
                 </label>
-                {#if jellyfinUrl.trim().toLowerCase().startsWith("http://")}
+                {#if /^http:/i.test(jellyfinAddress)}
                   <p class="http-warning">
                     This address uses plain HTTP. The password and token are not
                     encrypted on the network. Use HTTPS if the server supports
@@ -1211,72 +1184,37 @@
                 >
                   {jellyfinBusy === "add" ? "Connecting..." : "Connect"}
                 </button>
-                {#if jellyfinServers.length > 0}
-                  <button
-                    class="text-button"
-                    onclick={() => {
-                      jellyfinAddOpen = false;
-                      jellyfinPassword = "";
-                      jellyfinGrant = false;
-                    }}
-                    disabled={jellyfinBusy !== null}
-                  >
-                    Cancel
-                  </button>
-                {/if}
-              {:else if backend}
+              {:else if backend && quick.step !== "waiting"}
                 <button
                   class="button-line"
                   onclick={() => void startQuickConnect()}
-                  disabled={!canQuickStart || jellyfinBusy !== null}
+                  disabled={!canQuickStart || jellyfinBusy !== null || quick.step === "starting"}
                 >
-                  {jellyfinQuickState === "starting"
-                    ? "Starting..."
-                    : jellyfinQuickState === "idle" ||
-                        jellyfinQuickState === "approved"
-                      ? "Connect"
-                      : "Start again"}
+                  {quick.step === "starting" ? "Starting..." : "Connect"}
                 </button>
-                {#if jellyfinQuickState === "waiting"}
-                  <button class="text-button" onclick={() => void cancelQuickConnect()}>
-                    Cancel
-                  </button>
-                {/if}
-                {#if jellyfinServers.length > 0}
-                  <button
-                    class="text-button"
-                    onclick={() => {
-                      stopQuickPolling();
-                      jellyfinQuickHandle = "";
-                      jellyfinQuickCode = "";
-                      jellyfinQuickState = "idle";
-                      jellyfinAddOpen = false;
-                      jellyfinGrant = false;
-                    }}
-                    disabled={jellyfinBusy !== null}
-                  >
-                    Close
-                  </button>
+                {#if webServer}
+                  <span class="pin-wait">Opens Jellyfin in a new tab.</span>
                 {/if}
               {/if}
-              <button
-                type="button"
-                class="text-button"
-                onclick={() => void openSavedJellyfin()}
-                disabled={jellyfinOpening.length > 0}
-              >
-                {jellyfinOpening.length > 0 ? "Opening..." : "Open in browser"}
-              </button>
+              {#if jellyfinServers.length > 0 && quick.step !== "waiting"}
+                <button
+                  class="text-button"
+                  onclick={() => {
+                    resetJellyfinForm();
+                    jellyfinAddOpen = false;
+                  }}
+                  disabled={jellyfinBusy !== null}
+                >
+                  Close
+                </button>
+              {/if}
             </div>
           </div>
         {:else}
           <button
             class="button-line"
             onclick={() => {
-              stopQuickPolling();
-              jellyfinQuickHandle = "";
-              jellyfinQuickCode = "";
-              jellyfinQuickState = "idle";
+              resetJellyfinForm();
               jellyfinAddOpen = true;
             }}
           >
