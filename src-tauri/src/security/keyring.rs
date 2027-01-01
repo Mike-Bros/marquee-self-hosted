@@ -459,6 +459,66 @@ pub fn delete_tmdb_key_for_subject(subject: &str) -> AppResult<()> {
 mod tests {
     use super::*;
 
+    static TMDB_RESOLVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TmdbKeyCleanup {
+        subject: String,
+    }
+
+    impl Drop for TmdbKeyCleanup {
+        fn drop(&mut self) {
+            let _ = delete_server_tmdb_key();
+            let _ = delete_tmdb_key_for_subject(&self.subject);
+        }
+    }
+
+    #[test]
+    fn broken_saved_server_tmdb_key_does_not_fall_through_to_host_key() {
+        let _lock = TMDB_RESOLVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let subject = format!("keyring-broken-server-subject-{}", std::process::id());
+        let _cleanup = TmdbKeyCleanup {
+            subject: subject.clone(),
+        };
+        write_server_tmdb_key("short").expect("write malformed server key");
+        let host_key =
+            Credential::from_key("0123456789abcdef0123456789abcdef").expect("host credential");
+
+        let keys = resolve_tmdb_keys(Some(&subject), Some(host_key)).expect("resolve");
+
+        assert!(
+            keys.in_use.is_none(),
+            "a saved but malformed server key must not fall through to the host key"
+        );
+        assert!(keys.server_saved);
+        assert!(!keys.own_saved);
+    }
+
+    #[test]
+    fn broken_own_tmdb_key_does_not_fall_through_to_server_or_host_key() {
+        let _lock = TMDB_RESOLVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let subject = format!("keyring-broken-own-subject-{}", std::process::id());
+        let _cleanup = TmdbKeyCleanup {
+            subject: subject.clone(),
+        };
+        write_tmdb_key_for_subject(&subject, "short").expect("write malformed own key");
+        write_server_tmdb_key("0123456789abcdef0123456789abcdef").expect("write server key");
+        let host_key =
+            Credential::from_key("fedcba9876543210fedcba9876543210").expect("host credential");
+
+        let keys = resolve_tmdb_keys(Some(&subject), Some(host_key)).expect("resolve");
+
+        assert!(
+            keys.in_use.is_none(),
+            "a saved but malformed own key must not fall through to the server or host key"
+        );
+        assert!(keys.own_saved);
+        assert!(keys.server_saved);
+    }
+
     #[test]
     fn detects_v3_keys_and_v4_tokens() {
         assert_eq!(
