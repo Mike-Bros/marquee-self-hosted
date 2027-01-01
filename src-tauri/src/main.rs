@@ -95,6 +95,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    tokio::spawn(state.tmdb.clone().delete_old_answers_daily());
     if let Err(error) = state
         .native
         .configure(config.bind_addr, config.data_dir.join("native"))

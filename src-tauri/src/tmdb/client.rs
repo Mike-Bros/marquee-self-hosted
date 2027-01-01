@@ -19,6 +19,7 @@ pub struct TmdbResponse {
     pub last_modified: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TmdbClient {
     http: Client,
     base_url: Url,
