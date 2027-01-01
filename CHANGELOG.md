@@ -55,6 +55,8 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   use Tailscale or bracketed IPv6 addresses to reach a private network.
 - A saved TMDB answer is shown when TMDB rate limits the server, instead of an
   error.
+- Jellyfin and Plex posters no longer stay blank when many load at once. They have
+  their own limit and wait up to 15 seconds instead of being refused immediately.
 - Two Marquee installs or users connected to the same Jellyfin account no
   longer sign each other out.
 - Connecting a Jellyfin account again replaces its token instead of failing and
