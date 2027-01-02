@@ -172,7 +172,10 @@ impl ProxyAuth {
 
     fn is_image(self, path: &str) -> bool {
         match self {
-            Self::Jellyfin => path.starts_with("Items/") && path.contains("/Images/"),
+            Self::Jellyfin => {
+                let lower = path.to_ascii_lowercase();
+                lower.starts_with("items/") && lower.contains("/images/")
+            }
             Self::Plex => plex_image_path_allowed(path),
         }
     }
@@ -1783,6 +1786,100 @@ mod tests {
 
         drop(busy);
         assert_eq!(poster.await.status(), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn image_wait_timeout_answers_busy_without_holding_playback_permits() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "image/png", b"DATA".to_vec()));
+        let proxy = session(server.base_url()).await;
+        let busy = proxy
+            .state
+            .image_permits
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_IMAGES as u32)
+            .await
+            .expect("every image permit");
+        let request = Request::new(Body::empty());
+        let mut poster = Box::pin(forward_media_request(
+            Arc::clone(&proxy.state),
+            request,
+            "Items/movie-1/images/Primary",
+            "",
+        ));
+        assert!(
+            futures_util::poll!(&mut poster).is_pending(),
+            "a mixed-case image request should wait for an image permit"
+        );
+        assert_eq!(
+            proxy.state.permits.available_permits(),
+            MAX_CONCURRENT_REQUESTS,
+            "an image waiting for its pool must not hold a playback permit"
+        );
+
+        tokio::time::advance(MAX_IMAGE_WAIT + Duration::from_millis(1)).await;
+        let response = match futures_util::poll!(&mut poster) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => panic!("image wait did not time out"),
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("busy body");
+        assert_eq!(body.as_ref(), b"The proxy is busy.");
+        assert!(server.requests().is_empty());
+        drop(busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_image_request_fails_immediately_when_the_media_pool_is_full() {
+        let server = MockJellyfin::start(|_| Reply::bytes(200, "video/mp4", b"VIDEO".to_vec()));
+        let proxy = session(server.base_url()).await;
+        let busy = proxy
+            .state
+            .permits
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_REQUESTS as u32)
+            .await
+            .expect("every non-image permit");
+        assert_eq!(
+            proxy.state.image_permits.available_permits(),
+            MAX_CONCURRENT_IMAGES
+        );
+        let request = Request::new(Body::empty());
+        let mut video = Box::pin(forward_media_request(
+            Arc::clone(&proxy.state),
+            request,
+            "Videos/movie-1/stream.mp4",
+            "",
+        ));
+        let response = match futures_util::poll!(&mut video) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => {
+                panic!("a video request must not wait when the media pool is full")
+            }
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("busy body");
+        assert_eq!(body.as_ref(), b"The proxy is busy.");
+        assert!(server.requests().is_empty());
+        drop(busy);
+    }
+
+    #[test]
+    fn image_classification_matches_only_artwork() {
+        assert!(ProxyAuth::Plex.is_image("library/metadata/123/thumb"));
+        assert!(ProxyAuth::Plex.is_image("library/metadata/123/art/1700000000"));
+        assert!(!ProxyAuth::Plex.is_image("library/parts/456/1700000000/film.mp4"));
+        assert!(!ProxyAuth::Plex.is_image("library/streams/5"));
+        assert!(!ProxyAuth::Plex.is_image("video/:/transcode/universal/start.m3u8"));
+
+        assert!(ProxyAuth::Jellyfin.is_image("Items/movie-1/Images/Primary"));
+        assert!(ProxyAuth::Jellyfin.is_image("Items/movie-1/images/Primary"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Items/movie-1/PlaybackInfo"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Videos/movie-1/stream.mp4"));
+        assert!(!ProxyAuth::Jellyfin.is_image("Audio/track-1/stream.mp3"));
     }
 
     #[tokio::test]
