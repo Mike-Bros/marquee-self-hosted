@@ -64,6 +64,14 @@ matches `package.json` and `src-tauri/Cargo.toml`.
   leaving a revoked one behind.
 - Links that open in a new tab no longer report a blocked pop-up when the tab
   opened.
+- In the demo catalogue, opening or adding to My List a title it does not have
+  says it is not in the demo catalogue and to turn on live TMDB data in
+  Settings, instead of showing a different film. It uses the frontend
+  `DEMO_TITLE_MISSING` error code rather than `NO_TMDB_KEY`.
+- The Jellyfin and Plex pages describe playback through the Marquee server's
+  media route, the Jellyfin setup copy mentions the username and password
+  fallback when Quick Connect is off, and Help no longer says web media server
+  playback is not implemented.
 - Clippy 1.100 findings in the P-Stream proxy and Stremio resume filters.
 
 ## 0.1.0 - 2026-12-12
