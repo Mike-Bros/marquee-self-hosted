@@ -43,6 +43,7 @@ export type ApiErrorCode =
   | "TMDB_429"
   | "TMDB_ERROR"
   | "NO_TMDB_KEY"
+  | "DEMO_TITLE_MISSING"
   | "KEYRING_UNAVAILABLE"
   | "DB_BUSY"
   | "DB_CORRUPT"
@@ -4598,9 +4599,9 @@ function requireDemoTitle(id: string): Title {
   const title = titleById(id);
   if (title) return title;
   throw new ApiCallError({
-    code: "NO_TMDB_KEY",
+    code: "DEMO_TITLE_MISSING",
     message:
-      "This title is not in the demo catalogue. Turn on live TMDB data in Settings to open it.",
+      "This title is not in the demo catalogue. Turn on live TMDB data in Settings to open or add it.",
     diagnosticsId: "demo-catalogue",
   });
 }
